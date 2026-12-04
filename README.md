@@ -60,15 +60,20 @@ or, for a single scoped change, `/adw <repo-key> <brief.md>`. Open http://127.0.
 | `skills/*/SKILL.md`, `skills/*/references/` | each skill's operative rules; the rationale behind them sits in `references/` |
 | `skills/adw/` | `/adw` — one segment to a merged PR |
 | `skills/adw-lead/` | `/adw-lead` — the epic conductor |
+| `skills/second-mate/` | no-chat automated watch tab on Sonnet + 160k auto-compact cap (absorbs watchdog/event wakes) |
 | `skills/first-mate/`, `skills/continue/` | the fleet overseer tab (watching, requests, planning handoff, triage in a child), and jumping to one board item |
 | `skills/plan-epic/` | `/plan-epic`: plan an epic with you in one tab, then hand it to the first mate (`adw-lead-state init --planning`, `handoff`) |
 | `skills/retro/`, `skills/efficiency-review/`, `skills/herdr/` | session retrospective, weekly spend review, driving herdr |
+| `hubd/` | local SQLite WAL coordination & telemetry daemon (`adw-hub`), codified second mate, cgroup revert-check, and incremental Claude + Antigravity telemetry shipper (`docs/hubd.md`) |
+| `mcp_bridge/` | OAuth 2.1 + PKCE Streamable HTTP MCP bridge for ChatGPT Voice across all Herdr machines and spaces (`docs/voice-mcp.md`) |
 | `board/` | the ADW Board, `adw-ask` (decision queue), `adw-status` (tab state), `adw-epic-report` (per-epic cost and cycle report), `reqs.py` (request queue), `mux.py` and `terminals.py` (herdr app terminal control and live terminal map) |
 | `bin/` | `cow-worktree`, `ci-preflight`, `review-receipt`, the pre-push gate, `adw-lead-state`, pruning |
 | `bin/req` | `req add\|ls\|show\|set\|doing\|wait\|done\|told`: the queue of ad-hoc asks, kept in `$ADW_HOME/state/requests.json`; shown on the board and the digest, stale ones wake the first mate |
 | `bin/adw-mux` | `adw-mux list\|get\|send\|read\|keys\|focus\|run` for herdr app terminals (ids `t7` or `<machine>/t7`; config `$ADW_HOME/mux.json` from `config/mux.example.json`) |
 | `bin/review-tier`, `mate-cost` | `review-tier <worktree>` prints high or low for a diff (the gate refuses a Claude-review skip on high); `mate-cost` reports the first mate's daily context and cost |
 | `bin/pr-state`, `pr-ship`, `pr-reply` | PR CI/review/merge state, rule-gated merge, review-thread replies; configured by `$ADW_HOME/pr-tools.json` |
+| `bin/neon-review`, `agy-opus-review`, `agy-claude-worker` | detached sandboxed Antigravity (`agy`) review with per-pool automatic quota floor, plus separate-pool Claude Opus review & scoped Sonnet worktree worker |
+| `bin/quota-router`, `shadow-ab-label` | dynamic cross-provider quota-band advisor and strictly read-only Hydrogen vs Haiku event-labeling shadow A/B evaluator |
 | `bin/codex-review`, `claude-review`, `efficiency-report` | second-model review, headless Claude review (both write a verdict file for `review-receipt --report`), context-spend report |
 | `bin/adw-tick`, `adw-disk-check` | cheap lead wake check; host disk reading the board alerts on |
 | `bin/adw-respawn`, `dev-cleanup` | restart a terminal's claude session in place keeping its labels, cwd and session; prune merged worktrees across `ADW_CLEANUP_REPOS` |

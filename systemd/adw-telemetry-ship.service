@@ -1,0 +1,7 @@
+[Unit]
+Description=Ship Claude and Antigravity turn telemetry to adw-hubd SQLite
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/adw-hub ship-telemetry --hours 168

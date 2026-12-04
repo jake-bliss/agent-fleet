@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Thin CLI client for adw-hubd (local SQLite hub daemon, codified Second Mate, First Mate brief)."""
+import argparse, json, os, sys, urllib.error, urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(os.environ.get("ADW_HOME") or Path.home() / ".claude/adw")))
+BASE = os.environ.get("ADW_HUBD_URL", "http://127.0.0.1:4519")
+
+
+def req(method: str, path: str, body: dict | None = None, headers: dict | None = None):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    if headers:
+        hdrs.update(headers)
+    r = urllib.request.Request(BASE + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            raw = resp.read().decode()
+            ctype = resp.headers.get("Content-Type", "")
+            return resp.status, (json.loads(raw) if "json" in ctype else raw)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="adw-hub")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("health")
+    sub.add_parser("brief")
+    sub.add_parser("shadow-sync")
+    sub.add_parser("pilot-report")
+    p_srv = sub.add_parser("serve")
+    p_srv.add_argument("--port", type=int, default=4519)
+    p_mem = sub.add_parser("memory")
+    p_mem.add_argument("key")
+    p_mem.add_argument("value")
+    p_mem.add_argument("--category", default="standing_rule")
+    p_mem.add_argument("--ttl-hours", type=float, default=None)
+    p_al = sub.add_parser("alert")
+    p_al.add_argument("raw")
+    p_al.add_argument("--count", type=int, default=1)
+    p_al.add_argument("--source", default="logwatch")
+    p_rp = sub.add_parser("reap")
+    p_rp.add_argument("--idle-hours", type=float, default=4.0)
+    p_rp.add_argument("--apply", action="store_true")
+    p_rp.add_argument("--include-leads", action="store_true")
+    p_rs = sub.add_parser("resume")
+    p_rs.add_argument("id", type=int)
+    p_rs.add_argument("--print-only", action="store_true")
+    p_sh = sub.add_parser("ship-telemetry")
+    p_sh.add_argument("--hours", type=float, default=168.0)
+    p_ts = sub.add_parser("telemetry-summary")
+    p_ts.add_argument("--days", type=float, default=7.0)
+    a = ap.parse_args()
+
+    if a.cmd == "serve":
+        from hubd import server
+        server.run_server(port=a.port)
+        return 0
+    if a.cmd == "health":
+        code, res = req("GET", "/health")
+    elif a.cmd == "brief":
+        code, res = req("GET", "/api/brief")
+        if code == 200:
+            print(res, end="")
+            return 0
+    elif a.cmd == "shadow-sync":
+        code, res = req("POST", "/api/shadow-sync", {})
+    elif a.cmd == "pilot-report":
+        code, res = req("GET", "/api/pilot/report")
+    elif a.cmd == "memory":
+        code, res = req("POST", "/api/memory", {"key": a.key, "category": a.category, "value": a.value, "ttl_hours": a.ttl_hours})
+    elif a.cmd == "alert":
+        code, res = req("POST", "/api/alerts/ingest", {"raw": a.raw, "count": a.count, "source": a.source})
+    elif a.cmd == "reap":
+        code, res = req("POST", "/api/reap", {"idle_hours": a.idle_hours, "apply": a.apply, "include_leads": a.include_leads})
+    elif a.cmd == "resume":
+        import subprocess
+        from hubd import db, reaper
+        conn = db.connect()
+        cmd = reaper.resume_cmd(conn, a.id)
+        if a.print_only:
+            print(" ".join(cmd))
+            return 0
+        return subprocess.run(cmd).returncode
+    elif a.cmd == "ship-telemetry":
+        from hubd import telemetry_shipper
+        res = telemetry_shipper.ship(hub_url=BASE, since_hours=a.hours)
+        code = 200
+    elif a.cmd == "telemetry-summary":
+        code, res = req("GET", f"/api/telemetry/summary?days={a.days}")
+    else:
+        return 2
+    print(json.dumps(res, indent=2) if isinstance(res, (dict, list)) else res)
+    return 0 if 200 <= code < 300 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

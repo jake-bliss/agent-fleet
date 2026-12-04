@@ -93,7 +93,7 @@ or the board buttons); on resume, reconcile and continue.
    - Record `"builder": "claude" | "codex"` per segment; prefer Codex for mechanical, low-risk
      segments; overnight Codex follows `$ADW_HOME/docs/codex-overnight.md`.
    - Adversarial cut: Codex critiques (missing deps, too-big segments, wrong seams) via
-     `codex-review plan <repo> <plan-file>`, never a Codex plugin wrapper.
+     `codex-review plan <repo> <plan-file>` (plus optional `neon-review plan <repo> <plan-file>` for a third-vendor critique; skip on exit `2`), never a Codex plugin wrapper.
    - **STOP:** file cut + DAG + parallel/sequential shape as an `adw-ask` (approve as cut / change it
      — the user's note carries reorder, drop/add, resize), end the turn, log to `decisions.md`. No
      dispatch before approval.

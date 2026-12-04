@@ -139,5 +139,20 @@ class RenderRequestsTest(unittest.TestCase):
         self.assertNotIn('dk("requests")} open', page)
 
 
+    def test_coalesce_merge_and_sync_epics(self):
+        r1, act1, _, _ = reqs.add_or_coalesce("Fix ENG-4201 checkout tax calculation", who="owner", coalesce=True)
+        self.assertEqual(act1, "created")
+        r2, act2, reason, _ = reqs.add_or_coalesce("ENG-4201 checkout tax calc follow-up", who="owner", coalesce=True)
+        self.assertEqual(act2, "coalesced")
+        self.assertEqual(r2["id"], r1["id"])
+        self.assertIn("ENG-4201", reason)
+
+        # Direct merge of duplicate requests
+        dup, _, _, _ = reqs.add_or_coalesce("Separate duplicate item", who="owner", coalesce=False)
+        kept, dropped = reqs.merge_requests(r1["id"], dup["id"])
+        self.assertEqual(kept["id"], r1["id"])
+        self.assertEqual(dropped["status"], "dropped")
+
+
 if __name__ == "__main__":
     unittest.main()

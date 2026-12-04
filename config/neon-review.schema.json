@@ -1,0 +1,100 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "sha",
+    "reviewer",
+    "verdict",
+    "findings",
+    "not_covered",
+    "report"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,64}$"
+    },
+    "reviewer": {
+      "type": "string",
+      "enum": [
+        "neon"
+      ]
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "file",
+          "line",
+          "severity",
+          "claim",
+          "scenario",
+          "proof",
+          "confidence",
+          "fix"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^N[0-9]+$"
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "important",
+              "suggestion"
+            ]
+          },
+          "claim": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          },
+          "proof": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "string",
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "fix": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "not_covered": {
+      "type": "string"
+    },
+    "report": {
+      "type": "string"
+    }
+  }
+}

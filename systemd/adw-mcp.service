@@ -1,0 +1,16 @@
+[Unit]
+Description=ADW Remote Voice MCP Server (OAuth 2.1 + PKCE)
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=ADW_MCP_HOST=127.0.0.1
+Environment=ADW_MCP_PORT=8788
+# Set ADW_MCP_PUBLIC_URL to your HTTPS reverse-proxy or Cloudflare Tunnel URL:
+# Environment=ADW_MCP_PUBLIC_URL=https://adw-mcp.example.com
+ExecStart=/usr/bin/python3 -m mcp_bridge.server
+WorkingDirectory=%h/.claude/adw
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

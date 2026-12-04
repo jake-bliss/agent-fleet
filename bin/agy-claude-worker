@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Scoped worktree implementation worker on Antigravity's separate Claude & GPT pool (claude-sonnet-5-5-medium).
+Confined strictly to an explicitly passed isolated worktree (refuses main checkouts just like worker.md)."""
+
+import argparse, json, os, re, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+LOG_PATH = Path(os.environ.get("ADW_HOME") or Path.home() / ".claude/adw") / "agy-worker-runs.jsonl"
+MAIN_CHECKOUT_NAMES = {"main", "projects", "src"}
+
+
+def now_utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_claude_pool(min_pct=15):
+    try:
+        r = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=10)
+        w = h = 100
+        for line in r.stdout.splitlines():
+            if line.startswith("Claude and GPT models"):
+                m = re.search(r"(\d+)%", line)
+                if m:
+                    val = int(m.group(1))
+                    if "Weekly" in line: w = val
+                    elif "Five Hour" in line: h = val
+        return (w >= min_pct and h >= min_pct), w, h
+    except Exception:
+        return True, -1, -1
+
+
+def validate_worktree(wt: str) -> str:
+    p = Path(wt).expanduser().resolve()
+    if not p.is_dir():
+        raise ValueError(f"worktree does not exist: {p}")
+    if p.name in MAIN_CHECKOUT_NAMES:
+        raise ValueError(f"refusing main checkout directory: {p} (must be an isolated worktree)")
+    git_entry = p / ".git"
+    if not git_entry.is_file():
+        raise ValueError(f"refusing non-worktree directory (expected .git file, not main repo .git dir): {p}")
+    return str(p)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Run a scoped worktree task on agy's Claude & GPT quota pool")
+    ap.add_argument("--wt", required=True, help="Absolute path to an isolated git worktree (main checkout refused)")
+    ap.add_argument("--model", default="claude-sonnet-5-5-medium", choices=[
+        "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+        "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+    ])
+    ap.add_argument("--caller", default="conductor")
+    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("prompt", help="Scoped task brief")
+    args = ap.parse_args()
+
+    try:
+        wt_abs = validate_worktree(args.wt)
+    except ValueError as e:
+        print(f"agy-claude-worker: REFUSED: {e}", file=sys.stderr)
+        return 2
+
+    ok, w_pct, h_pct = check_claude_pool(min_pct=15)
+    if not ok:
+        print(f"agy-claude-worker: quota floor reached on agy Claude/GPT pool (weekly={w_pct}%, 5h={h_pct}%)", file=sys.stderr)
+        return 2
+
+    t0 = time.time()
+    try:
+        r = subprocess.run(
+            ["agy", "--model", args.model, "--dangerously-skip-permissions", "--output-format", "json", "-p", args.prompt],
+            cwd=wt_abs, capture_output=True, text=True, timeout=args.timeout,
+        )
+        wall_ms = int((time.time() - t0) * 1000)
+        obj = {}
+        try:
+            obj = json.loads(r.stdout) if r.stdout.strip() else {}
+        except ValueError:
+            pass
+        rec = {
+            "ts": now_utc(),
+            "host": os.uname().nodename,
+            "caller": args.caller,
+            "wt": wt_abs,
+            "model": args.model,
+            "conversation_id": obj.get("conversation_id"),
+            "status": obj.get("status") or ("OK" if r.returncode == 0 else "ERR"),
+            "rc": r.returncode,
+            "wall_ms": wall_ms,
+            "duration_s": round(obj.get("duration_seconds", 0), 3) if obj.get("duration_seconds") else None,
+            "usage": obj.get("usage"),
+        }
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        if r.returncode != 0:
+            print(r.stderr or r.stdout, file=sys.stderr)
+            return r.returncode
+        print((obj.get("response") or r.stdout).strip())
+        return 0
+    except subprocess.TimeoutExpired:
+        print(f"agy-claude-worker: timeout after {args.timeout}s", file=sys.stderr)
+        return 124
+
+
+if __name__ == "__main__":
+    sys.exit(main())

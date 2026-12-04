@@ -2019,3 +2019,42 @@ class TestUnits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHydrogenLabelOptIn(unittest.TestCase):
+    def test_hydrogen_opt_in_and_haiku_fallbacks(self):
+        ev = {"source": "linear", "kind": "linear.mention", "title": "ENG-101", "body": "QA flow failed"}
+        cfg = dict(events.DEFAULTS, hydrogen_label_kinds=["linear.mention"])
+        calls = []
+
+        def fake_h(p, m, **k):
+            calls.append(("h", m))
+            return {"label": "change", "one_line": "QA failed"}
+
+        def fake_k(p, m, **k):
+            calls.append(("k", m))
+            return '{"label":"fyi","one_line":"fallback"}'
+
+        with mock.patch.object(events, "gemini_quota_ok", return_value=True), \
+             mock.patch.object(events, "run_hydrogen", side_effect=fake_h), \
+             mock.patch.object(events, "run_haiku", side_effect=fake_k):
+            self.assertEqual(events.haiku_label(ev, cfg), ("change", "QA failed"))
+            self.assertEqual(calls, [("h", "gemini-4-hydrogen-medium")])
+
+            calls.clear()
+            self.assertEqual(events.haiku_label(ev, dict(events.DEFAULTS)), ("fyi", "fallback"))
+            self.assertEqual(calls, [("k", "claude-haiku-5-5")])
+
+        calls.clear()
+        with mock.patch.object(events, "gemini_quota_ok", return_value=False), \
+             mock.patch.object(events, "run_hydrogen", side_effect=fake_h), \
+             mock.patch.object(events, "run_haiku", side_effect=fake_k):
+            self.assertEqual(events.haiku_label(ev, cfg), ("fyi", "fallback"))
+            self.assertEqual(calls, [("k", "claude-haiku-5-5")])
+
+        calls.clear()
+        with mock.patch.object(events, "gemini_quota_ok", return_value=True), \
+             mock.patch.object(events, "run_hydrogen", return_value=None), \
+             mock.patch.object(events, "run_haiku", side_effect=fake_k):
+            self.assertEqual(events.haiku_label(ev, cfg), ("fyi", "fallback"))
+            self.assertEqual(calls, [("k", "claude-haiku-5-5")])

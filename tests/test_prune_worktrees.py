@@ -102,5 +102,22 @@ print(json.dumps([r for r in rows if state == "ALL" or r["state"] == state]))
         self.assertNotIn("repo.gone", git(self.repo, "worktree", "list"))
 
 
+    def test_merged_at_pre_vs_post_merge_timestamp(self):
+        import importlib.machinery, importlib.util
+        from pathlib import Path
+        from datetime import datetime, timezone
+        loader = importlib.machinery.SourceFileLoader("pw_mod", str(Path(__file__).resolve().parent.parent / "bin/prune-worktrees"))
+        spec = importlib.util.spec_from_loader("pw_mod", loader)
+        pw = importlib.util.module_from_spec(spec)
+        loader.exec_module(pw)
+
+        wt = self.worktree("reused-ts", "MERGED")
+        head_ts = int(git(wt, "log", "-1", "--format=%ct", "HEAD").strip())
+        after_iso = datetime.fromtimestamp(head_ts + 300, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        before_iso = datetime.fromtimestamp(head_ts - 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertTrue(pw.contained_in_pr(wt, [{"state": "MERGED", "headRefOid": "0" * 40, "number": 1, "mergedAt": after_iso}]))
+        self.assertFalse(pw.contained_in_pr(wt, [{"state": "MERGED", "headRefOid": "0" * 40, "number": 1, "mergedAt": before_iso}]))
+
+
 if __name__ == "__main__":
     unittest.main()

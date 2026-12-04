@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Adversarial read-only diff/plan review using Antigravity's separate Claude & GPT quota pool
+# (claude-opus-5-5-high by default). Reuses neon-review's detached worktree, .env denies, sandbox, and schema validation.
+exec env AGY_REVIEW_MODEL="${AGY_REVIEW_MODEL:-claude-opus-5-5-high}" "$(dirname "$(readlink -f "$0")")/neon-review" "$@"
