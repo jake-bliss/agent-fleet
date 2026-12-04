@@ -60,6 +60,7 @@ DEFAULTS = {
     "slack_every_minutes": 10, "slack_max_history_calls": 10, "slack_max_threads": 10,
     "first_mate_pane": "w1:p2", "slack_digest_channel": "", "digest_times": ["09:00", "17:00"],
     "timezone": "UTC", "wake_rate_limit_s": 600, "haiku_model": "claude-haiku-5-5",
+    "hydrogen_model": "gemini-4-hydrogen-medium", "hydrogen_label_kinds": [], "hydrogen_min_weekly_pct": 30, "hydrogen_min_5h_pct": 25,
     "backfill_minutes": 60, "route_budget_s": 120,
 }
 
@@ -767,11 +768,64 @@ LABEL_PROMPT = (
 LABELED = ("linear.mention", "slack.mention", "slack.dm", "monday.mention", "slack.thread_reply")
 
 
+_GEMINI_QUOTA_CACHE = {"at": 0.0, "ok": True}
+HYDROGEN_LABEL_SCHEMA = json.dumps({
+    "type": "object",
+    "properties": {"label": {"type": "string", "enum": ["question", "change", "fyi"]}, "one_line": {"type": "string"}},
+    "required": ["label", "one_line"],
+})
+
+
+def gemini_quota_ok(min_weekly_pct=30, min_5h_pct=25):
+    t = time.time()
+    if t - _GEMINI_QUOTA_CACHE["at"] < 60.0:
+        return _GEMINI_QUOTA_CACHE["ok"]
+    ok = True
+    try:
+        r = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=10)
+        w = h = None
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("Gemini Models"):
+                m = re.search(r"(\d+)%", line)
+                if m:
+                    if "Weekly" in line: w = int(m.group(1))
+                    elif "Five Hour" in line: h = int(m.group(1))
+        if (w is not None and w < min_weekly_pct) or (h is not None and h < min_5h_pct):
+            ok = False
+    except Exception:
+        ok = False
+    _GEMINI_QUOTA_CACHE.update({"at": t, "ok": ok})
+    return ok
+
+
+def run_hydrogen(prompt, model, timeout=35):
+    try:
+        with tempfile.TemporaryDirectory(prefix="adw-hydrogen-") as empty:
+            r = subprocess.run(
+                ["agy", "--model", model, "--disable-slash-commands", "--output-format", "json",
+                 "--json-schema", HYDROGEN_LABEL_SCHEMA, "-p", prompt],
+                capture_output=True, text=True, timeout=timeout, cwd=empty,
+            )
+        if r.returncode != 0 or not r.stdout:
+            return None
+        obj = json.loads(r.stdout)
+        so = obj.get("structured_output")
+        return so if isinstance(so, dict) else parse_json_obj(obj.get("response") or "")
+    except Exception:
+        return None
+
+
 def haiku_label(ev, cfg, deadline=None):
     if deadline is not None and now() >= deadline:
         return None
-    raw = run_haiku(LABEL_PROMPT.format(source=ev["source"], title=clean(ev.get("title")),
-                                        body=FENCE.sub("[marker removed]", (ev.get("body") or "")[:2048])), cfg["haiku_model"])
+    prompt = LABEL_PROMPT.format(source=ev["source"], title=clean(ev.get("title")),
+                                 body=FENCE.sub("[marker removed]", (ev.get("body") or "")[:2048]))
+    h_kinds = cfg.get("hydrogen_label_kinds") or ()
+    if ev.get("kind") in h_kinds and gemini_quota_ok(cfg.get("hydrogen_min_weekly_pct", 30), cfg.get("hydrogen_min_5h_pct", 25)):
+        hobj = run_hydrogen(prompt, cfg.get("hydrogen_model") or "gemini-4-hydrogen-medium")
+        if isinstance(hobj, dict) and hobj.get("label") in ("question", "change", "fyi"):
+            return hobj["label"], clean(hobj.get("one_line"), 200)
+    raw = run_haiku(prompt, cfg["haiku_model"])
     obj = parse_json_obj(raw)
     if not isinstance(obj, dict) or obj.get("label") not in ("question", "change", "fyi"):
         return None

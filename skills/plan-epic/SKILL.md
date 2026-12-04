@@ -56,7 +56,7 @@ Fill these sections; replace the `(fill at the frame gate)` placeholder.
   handoff becomes an `adw-ask --epic <slug>`.
 
 ## 5. Critique
-`codex-review plan <repo> "$ADW_HOME/epics/<slug>/plan.md"`. Adjudicate each finding, never relay it. A
+`codex-review plan <repo> "$ADW_HOME/epics/<slug>/plan.md"` and (when Antigravity `agy` is installed) `neon-review plan <repo> "$ADW_HOME/epics/<slug>/plan.md"` (on exit `2` infra/quota floor, proceed with Codex alone and note it). Adjudicate each finding, never relay it. A
 finding about current code survives only when you probe the tree and it shows. Fold the survivors into
 `plan.md` and tell the owner which ones changed the plan.
 

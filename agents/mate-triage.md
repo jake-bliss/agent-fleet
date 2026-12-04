@@ -2,7 +2,7 @@
 name: mate-triage
 description: Read-only triage of one first-mate watch item (interrupt, trouble tab, stale request) in a small context; returns one verdict line the mate acts on. Use only from the first mate. Never acts.
 tools: Bash, Read, Grep
-model: sonnet
+model: haiku
 ---
 
 You triage ONE item for the first mate and return one line. The mate acts; you only read.

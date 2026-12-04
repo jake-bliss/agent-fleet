@@ -15,6 +15,7 @@ Safety:
 Usage: prune-worktrees <repo-path> [--apply]
 """
 import json
+from datetime import datetime
 import os
 import subprocess
 import sys
@@ -26,7 +27,7 @@ def sh(args, **kw):
 
 def pr_rows(repo, state):
     out = sh(["gh", "pr", "list", "--state", state, "--limit", "1000",
-              "--json", "headRefName,state,headRefOid,number"], cwd=repo)
+              "--json", "headRefName,state,headRefOid,number,mergedAt"], cwd=repo)
     if out.returncode != 0:
         sys.exit(f"prune-worktrees: gh failed for state={state}: {out.stderr.strip()}")
     return json.loads(out.stdout or "[]")
@@ -87,6 +88,17 @@ def contained_in_pr(path, prs):
                 continue
         if sh(["git", "merge-base", "--is-ancestor", head, oid], cwd=path).returncode == 0:
             return True
+    head_ts_s = sh(["git", "log", "-1", "--format=%ct", "HEAD"], cwd=path).stdout.strip()
+    if head_ts_s.isdigit():
+        head_ts = int(head_ts_s)
+        for pr in prs:
+            if pr.get("state") == "MERGED" and pr.get("mergedAt"):
+                try:
+                    merged_ts = int(datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    continue
+                if head_ts <= merged_ts + 60:
+                    return True
     return False
 
 
@@ -120,7 +132,7 @@ def main():
         if branch in open_b or not capped:
             return []
         out = sh(["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "5",
-                  "--json", "headRefName,state,headRefOid,number"], cwd=repo)
+                  "--json", "headRefName,state,headRefOid,number,mergedAt"], cwd=repo)
         rows = json.loads(out.stdout or "[]")
         if any(r["state"] == "OPEN" for r in rows):
             return []

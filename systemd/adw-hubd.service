@@ -1,0 +1,14 @@
+[Unit]
+Description=ADW Hub Daemon (local SQLite WAL, codified second mate, crypto trust plane)
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Set ADW_BOARD_TS_HOST and ADW_BOARD_TS_USER if proxying behind Tailscale Serve
+# Environment=ADW_BOARD_TS_HOST=hub.example.ts.net
+# Environment=ADW_BOARD_TS_USER=you@example.com
+ExecStart=/usr/bin/python3 -I %h/.local/bin/adw-hub serve --port 4519
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

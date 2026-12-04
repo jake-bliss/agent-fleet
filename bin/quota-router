@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Dynamic quota-aware cross-provider routing advisor for multi-provider fleets (read-only).
+Reads live `agy usage` remaining % and reset timestamps, computes sustainable daily burn
+budget on a single Google weekly subscription, reserves orchestration headroom
+(first-mate, orchestrator, neon-review), and outputs concrete dynamic routing recommendations."""
+
+import json, re, subprocess, sys
+from datetime import datetime, timezone
+
+def parse_agy_usage():
+    r = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=15)
+    pools = {}
+    for line in r.stdout.splitlines():
+        parts = [p.strip() for p in line.split("\t") if p.strip()]
+        if len(parts) < 3:
+            continue
+        pool, window, pct_s = parts[0], parts[1], parts[2]
+        reset = parts[3] if len(parts) > 3 else None
+        m = re.search(r"(\d+)%", pct_s)
+        pct = int(m.group(1)) if m else None
+        pools.setdefault(pool, {})[window] = {"pct": pct, "reset": reset}
+    return pools
+
+def hours_until(iso_ts):
+    if not iso_ts or iso_ts.startswith("1970-"):
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        return round((dt - datetime.now(timezone.utc)).total_seconds() / 3600.0, 2)
+    except Exception:
+        return None
+
+def compute_allocation():
+    pools = parse_agy_usage()
+    gem = pools.get("Gemini Models", {})
+    cg = pools.get("Claude and GPT models", {})
+
+    gw = (gem.get("Weekly Limit Remaining") or {}).get("pct")
+    g5 = (gem.get("Five Hour Limit Remaining") or {}).get("pct")
+    gw_hrs = hours_until((gem.get("Weekly Limit Remaining") or {}).get("reset"))
+    g5_hrs = hours_until((gem.get("Five Hour Limit Remaining") or {}).get("reset"))
+
+    cgw = (cg.get("Weekly Limit Remaining") or {}).get("pct")
+    cg5 = (cg.get("Five Hour Limit Remaining") or {}).get("pct")
+
+    # Sustainable daily burn on Google weekly (preserving 30% orchestration floor until final 24h)
+    days_left = round(gw_hrs / 24.0, 2) if gw_hrs and gw_hrs > 0 else None
+    reserve_floor = 30 if (gw_hrs is None or gw_hrs > 24) else 15
+    spendable_pct = max(0, (gw or 0) - reserve_floor)
+    daily_budget_pct = round(spendable_pct / days_left, 1) if days_left else None
+
+    if gw is None or g5 is None:
+        band = "unknown"
+    elif gw < reserve_floor or g5 < 25:
+        band = "reserve_orchestration_only"
+    elif (gw > 60 and g5 >= 40) or (gw_hrs is not None and gw_hrs <= 36 and gw >= 35):
+        band = "abundant_use_google_actively"
+    else:
+        band = "balanced_selective_google"
+
+    recs = {
+        "reserve_orchestration_only": {
+            "triage_escalation_shadow": "PAUSE (preserve Google headroom for first-mate + orchestrator + neon-review)",
+            "read_only_lookups": "claude-haiku-5-5 (mate-triage / Explore)",
+            "safe_deep_overflow": "agy claude-sonnet-5-5-medium (separate Claude/GPT pool)" if (cgw or 0) >= 25 else "claude-sonnet-5-5",
+        },
+        "balanced_selective_google": {
+            "triage_escalation_shadow": "gemini-4-hydrogen-medium (selective high-value nuance/trap triage)",
+            "read_only_lookups": "claude-haiku-5-5 bulk + gemini-4-hydrogen-medium for nuanced multi-factor lookups",
+            "safe_deep_overflow": "agy claude-sonnet-5-5-medium (100% separate pool) when native Claude 5h tightens",
+        },
+        "abundant_use_google_actively": {
+            "triage_escalation_shadow": "gemini-4-hydrogen-medium (active shadow A/B + nuanced triage)",
+            "read_only_lookups": "split dynamically: gemini-4-hydrogen-medium for nuanced triage/lookups, claude-haiku-5-5 for high-frequency bulk",
+            "safe_deep_overflow": "agy claude-sonnet-5-5-medium (separate untouched pool)",
+        },
+    }.get(band, {})
+
+    return {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "google_gemini": {
+            "weekly_remaining_pct": gw,
+            "weekly_reset_in_hours": gw_hrs,
+            "five_hour_remaining_pct": g5,
+            "five_hour_reset_in_hours": g5_hrs,
+            "orchestration_reserve_floor_pct": reserve_floor,
+            "spendable_above_reserve_pct": spendable_pct,
+            "sustainable_daily_burn_pct": daily_budget_pct,
+        },
+        "agy_claude_gpt": {
+            "weekly_remaining_pct": cgw,
+            "five_hour_remaining_pct": cg5,
+        },
+        "dynamic_band": band,
+        "routing": recs,
+        "frontier_guardrails": "100% unchanged (auth, money, migrations, architecture, reviewer[opus], codex-review, neon-review, pr-ship)",
+    }
+
+if __name__ == "__main__":
+    print(json.dumps(compute_allocation(), indent=2))

@@ -1,0 +1,46 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reviewer",
+    "run_id",
+    "sha",
+    "finding_id",
+    "claim",
+    "result",
+    "proof"
+  ],
+  "properties": {
+    "reviewer": {
+      "type": "string",
+      "enum": [
+        "codex"
+      ]
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,64}$"
+    },
+    "finding_id": {
+      "type": "string",
+      "pattern": "^N[0-9]+$"
+    },
+    "claim": {
+      "type": "string"
+    },
+    "result": {
+      "type": "string",
+      "enum": [
+        "reproduces",
+        "does-not-reproduce"
+      ]
+    },
+    "proof": {
+      "type": "string"
+    }
+  }
+}

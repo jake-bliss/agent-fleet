@@ -100,6 +100,8 @@ link "$REPO/review" "$ADW_HOME/review"
 link "$REPO/board" "$ADW_HOME/board"
 link "$REPO/docs" "$ADW_HOME/docs"
 link "$REPO/hooks" "$ADW_HOME/hooks"
+link "$REPO/hubd" "$ADW_HOME/hubd"
+link "$REPO/mcp_bridge" "$ADW_HOME/mcp_bridge"
 
 echo "config -> $ADW_HOME"
 for f in "$REPO"/config/*.example.json; do

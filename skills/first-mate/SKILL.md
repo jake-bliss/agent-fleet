@@ -161,3 +161,12 @@ handoff to `notes.md` and tell the user: "first mate due a `/clear` — run `/fi
 
 ## Periodic review (after about a week, or when the user asks)
 Follow `references/periodic-review.md`.
+
+
+## Dispatch, parallelization, and decision discipline
+- **Non-blocking grab-and-dispatch (<10s / max 2 inline tool calls):** Stay immediately free for the owner's next message. Never run 3+ synchronous fetches, log dives, or CLI chains inline in your own turn. Record/coalesce with `req add "<what>" --who owner --coalesce --json` (one fast call), immediately offload multi-step work to a background subagent or worker pane, reply in 1–2 lines naming `r-<n>` + the worker, and end your turn (never poll — rely on reactive wakeup).
+  - **Multi-provider subagent split:** For quick reactive lookups/triage (<2m), use lightweight models (`mate-triage` on Haiku, or `flash` in Antigravity). For heavier background work (>2m, multi-step CLI/repo work, builds), spawn a Sonnet worker pane on a worker host or hand off to the owning epic lead.
+- **Proactive parallel Sonnet dispatch:** Do not let safe `new` requests sit idle when worker machines have free RAM and open slots (`slots.json`). Fan out independent read-only diagnoses, coworker PR reviews (findings/drafts only), and non-prod-write worktree drafts concurrently on Sonnet workers, setting `--owner <host/pane>` and `req doing <id>` at launch and reconciling finished panes promptly into `req done`.
+- **Closed-loop request tracking:** Always pass `--coalesce` on `req add` (dedupes by ticket/PR/URL/epic-segment and surfaces live epic matches); collapse duplicates with `req merge <keep> <dup>`; link epic-backed requests with `req set <id> --epic <slug> [--segment <seg>]` so `req sync-epics` tracks progress and surfaces blockers automatically.
+- **Judge the decision, not stray domain nouns:** Keyword guards exist to stop blind auto-apply, not to force escalation of pure PR-split, `fix-streak`, or in-plan sequencing asks simply because an epic's domain mentions payments, passwords, or deploys.
+- **Single-approval prod writes & authorized merges:** Once CI and required reviews pass, merge without re-asking whenever the owner already authorized the request or it aligns with an approved epic direction (hold only unrequested/unapproved direction changes or unresolved high-risk findings). Prod writes and flag flips require approval once, not twice — if already approved beforehand, execute once prerequisites are green.

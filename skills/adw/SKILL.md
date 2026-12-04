@@ -59,7 +59,7 @@ others run the full suite locally (or on a remote CI box). **The PR review bot**
    **not** the brief (`$ADW_HOME/review/lenses/adversarial-review.md`); **6c**
    `codex-review diff <worktree> --base origin/<base>` (contract + matching lenses built in; prints the verdict only).
    Tier = max(step 0 plan tier, `review-tier <worktree>` on the real diff; high: more than 400 changed lines or a
-   risky path; it only goes up). **High** → 6a + 6c. **Low** → 6c only (6a never skipped if Codex built), then
+   risky path; it only goes up). **Serial Codex-first cascade:** run **6c** (`codex-review`) **first** — never burn a second-model review on a commit Codex already fails. Once 6c passes: **High** splits by sensitivity — **critical paths** (auth/session/permissions, billing/payments/money, DB migrations/DDL) → **6n** (`neon-review diff <worktree> --base origin/<base>`, detached read-only sandbox with automatic quota floor `<40%` weekly / `<25%` 5h exiting `2`) falling back automatically to **6a** (fresh Opus `reviewer`) on exit `2`, `rush: true`, or owner request; **other high diffs** → **6a** directly (or `agy-opus-review` to use Antigravity's separate Claude/GPT pool; `agy-claude-worker` is also available for scoped Sonnet worktree builds on that separate pool). **Low** → 6c only (6a never skipped if Codex built), then
    `review-receipt claude skip "low tier"`; the gate recomputes the tier and refuses a skip on high.
 4. **Adjudicate once** — verify every finding in code; where 6a/6c disagree, read the line, say who
    was right. **6b** checklist: DoD, scope fences, the repo's location/shape conventions. Green tests
