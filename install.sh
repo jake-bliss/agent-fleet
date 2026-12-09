@@ -102,6 +102,8 @@ link "$REPO/docs" "$ADW_HOME/docs"
 link "$REPO/hooks" "$ADW_HOME/hooks"
 link "$REPO/hubd" "$ADW_HOME/hubd"
 link "$REPO/mcp_bridge" "$ADW_HOME/mcp_bridge"
+link "$REPO/evals" "$ADW_HOME/evals"
+link "$REPO/templates" "$ADW_HOME/templates"
 
 echo "config -> $ADW_HOME"
 for f in "$REPO"/config/*.example.json; do
@@ -115,6 +117,11 @@ for f in "$REPO"/config/*.example.json; do
     note "created $dest (edit it)"
   fi
 done
+
+if [ ! -e "$ADW_HOME/review/reliability-checklist.yml" ] && [ -f "$REPO/review/reliability-checklist.example.yml" ]; then
+  cp "$REPO/review/reliability-checklist.example.yml" "$ADW_HOME/review/reliability-checklist.yml"
+  note "created $ADW_HOME/review/reliability-checklist.yml (edit for your repos)"
+fi
 
 echo "hooks -> $ADW_HOME/hooks (not registered; adw never edits ~/.claude/settings.json)"
 note "register them yourself: see $ADW_HOME/docs/hooks.md for the settings.json snippet"

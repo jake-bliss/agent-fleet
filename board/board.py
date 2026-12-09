@@ -880,6 +880,50 @@ def serve(args):
                 return self.send(200, "application/json", json.dumps(workspaces()).encode())
             if path == "/api/board":
                 return self.send(200, "application/json", *board_json())
+            if path.startswith("/plan/"):
+                slug = path[len("/plan/"):].strip("/")
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug):
+                    return self.send(400, "text/plain", b"bad epic slug\n")
+                ed = EPICS / slug
+                if not ed.is_dir():
+                    return self.send(404, "text/plain", b"epic not found\n")
+                tpl = (Path(__file__).resolve().parent / "board_plan.html").read_text()
+                html_out = tpl.replace("__SLUG_JSON__", json.dumps(slug)).replace("__SLUG__", slug)
+                return self.send(200, "text/html; charset=utf-8", html_out.encode())
+            if path == "/api/plan":
+                from urllib.parse import parse_qs, urlsplit
+                slug = parse_qs(urlsplit(self.path).query).get("epic", [""])[0]
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug):
+                    return self.send(400, "application/json", json.dumps({"error": "bad epic slug"}).encode())
+                ed = EPICS / slug
+                if not ed.is_dir():
+                    return self.send(404, "application/json", json.dumps({"error": "epic not found"}).encode())
+                plan_md = (ed / "plan.md").read_text(errors="replace") if (ed / "plan.md").exists() else ""
+                dec_md = (ed / "decisions.md").read_text(errors="replace") if (ed / "decisions.md").exists() else ""
+                g = {}
+                try:
+                    g = json.loads((ed / "graph.json").read_text())
+                except Exception:
+                    pass
+                rdy = {}
+                try:
+                    rdy = json.loads((ed / "READY.json").read_text())
+                except Exception:
+                    pass
+                stage = "ready" if (ed / "READY.json").exists() and not (ed / "lead.json").exists() else ("planning" if (ed / "PLANNING.json").exists() and not (ed / "READY.json").exists() else "live")
+                payload = {
+                    "slug": slug,
+                    "stage": stage,
+                    "repo": g.get("repo"),
+                    "goal": g.get("goal"),
+                    "forecast_segments": rdy.get("forecast_segments"),
+                    "forecast_lines": rdy.get("forecast_lines"),
+                    "mermaid_count": len(re.findall(r"```mermaid\b", plan_md)),
+                    "has_signoff": "## Human Alignment Sign-Off" in dec_md,
+                    "plan_md": plan_md,
+                    "decisions_md": dec_md,
+                }
+                return self.send(200, "application/json", json.dumps(payload).encode())
             if path == "/api/decision":
                 from urllib.parse import parse_qs, urlsplit
                 try:

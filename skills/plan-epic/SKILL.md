@@ -51,9 +51,9 @@ Fill these sections; replace the `(fill at the frame gate)` placeholder.
   - Sketch two structurally different cuts (for example by layer or by vertical slice), pick one, and say why.
   - Riskiest unknown first. Verification and baseline capture come before features.
   - Each segment lands on its own and ends in a checkable state.
+  - Include color-blind-safe Okabe-Ito Mermaid flowcharts/DAGs (`#56B4E9`, `#E69F00`, `#CC79A7` — never red-vs-green alone) so the owner can review the architecture visually on the board at `/plan/<slug>`.
   - List the segments with forecast changed lines (800 each at most; over 600 gets split) and their dependencies.
-- **Open questions**: the owner is here, so ask now. Log each answer in `decisions.md`. Anything still open at
-  handoff becomes an `adw-ask --epic <slug>`.
+- **Open questions**: the owner is here, so ask now. Log each answer in `decisions.md`, and record `## Human Alignment Sign-Off` once approved. Anything still open at handoff becomes an `adw-ask --epic <slug>`.
 
 ## 5. Critique
 `codex-review plan <repo> "$ADW_HOME/epics/<slug>/plan.md"` and (when Antigravity `agy` is installed) `neon-review plan <repo> "$ADW_HOME/epics/<slug>/plan.md"` (on exit `2` infra/quota floor, proceed with Codex alone and note it). Adjudicate each finding, never relay it. A

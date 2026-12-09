@@ -1,28 +1,64 @@
 #!/usr/bin/env python3
 """review-tier [--flagged <FLAG_KEY>] [<worktree> | <base>..<head>]  ->  "high"|"flag-check"|"low" plus a reason line.
 
-high: more than 400 added+deleted lines or any changed path in the risky set (edit RISKY for your repos).
+low (config-only, the operator 11-20): every changed path is a manifests/configs/<env>/applications/<app>/values.yaml and no added line
+references a secret (secretRef/secretKeyRef/remoteRef/ExternalSecret), regardless of risky names.
+high: any changed path in the risky set, or more than 1,200 counted lines (size alone under that never forces high).
+Counted lines leave out lockfiles and generated files (schema.rb, structure.sql, openapi/contracts regen, snapshots).
 flag-check: flag-gated work that would otherwise be low; Opus runs only the flag-coverage check.
 --flagged records the key in the repo's per-worktree git dir (adw-flagged); every later review-tier,
 review-receipt skip and pre-push gate run in that checkout then returns flag-check or high, never low,
 so a PR that will merge via pr-ship --flagged always gets a direct Opus pass.
 Default range: merge-base with the origin default branch..HEAD, in the current directory.
+
+review-tier --fix-delta <base>|--history <adw-review-history.json> [<head>]  ->  "small"|"review" plus a reason line: a fix commit after round 1 needs a Codex
+delta review unless <base>..<head> changes at most 50 counted lines outside tests and no risky non-test path. <base> is
+the last commit Codex reviewed and must be a strict ancestor of <head>; anything else says "review". With --history it is
+the newest codex pass/fail row on a branch-only strict ancestor of <head> (skips never move it, so small fixes add up).
 """
 import os
 import re
 import subprocess
 import sys
 
-MAX_LINES = 400
+MAX_LINES = 1200
+FIX_DELTA_MAX = 50
+PROOF_ONLY_MAX = 400
+TEST_PATH = re.compile(r"(^|/)(spec|specs|test|tests|__tests__)/|_(spec|test)\.rb$|\.(test|spec)\.[cm]?[jt]sx?$")
+TEST_FILE = re.compile(r"_(spec|test)\.rb$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|_test\.(go|py)$")
+SOURCE_DIR = re.compile(r"(^|/)(app|src|lib|pages|api)/")
+
+
+def is_test_path(path):
+    """A test file by name, or a file under a test dir that isn't itself inside app/src/lib/pages/api source."""
+    if TEST_FILE.search(path):
+        return True
+    m = re.search(r"(^|/)(spec|specs|test|tests|__tests__)/", path)
+    return bool(m) and not SOURCE_DIR.search(path[:m.start() + 1] + path[m.end():])
 RISKY = re.compile(
     r"(^|/)(sidekiq|workers?|consumers?|jobs)/|_job\.rb$"
     r"|(^|/)db/(migrate/|structure\.sql|schema\.rb)"
-        r"|refund|pric(e|ing)|charge|commission|payout|payment|checkout|wallet"
+    r"|(^|/)app/services/sync_engine/(connections|exporters|extractors|importers|transformers)/"
+    r"|refund|pric(e|ing)|charge|commission|payout|payment|checkout|wallet"
     r"|(^|/|_)orders?(/|_|\.)|permission|polic(y|ies)|(^|/|_)roles?(/|_|\.)"
     r"|secret|credential|token|tenant|migrat|webhook|(?<!a)sync|ledger"
     r"|(^|[^a-z]|o)auth(?!ors?([^a-z]|$))|(^|[^a-z])lock(s|ed|ing)?([^a-z]|$)"
     r"|prepush-gate|review-receipt|review-tier|(^|/)hooks/", re.I)
+CRITICAL_SECOND_MODEL = re.compile(
+    r"(^|/)db/(migrate/|structure\.sql|schema\.rb)"
+    r"|(^|/)app/services/sync_engine/(connections|exporters|extractors|importers|transformers)/"
+    r"|refund|pric(e|ing)|charge|commission|payout|payment|checkout|wallet"
+    r"|(^|/|_)orders?(/|_|\.)|permission|polic(y|ies)|(^|/|_)roles?(/|_|\.)"
+    r"|secret|credential|token|tenant|migrat|webhook|(?<!a)sync|ledger|pii"
+    r"|(^|[^a-z]|o)auth(?!ors?([^a-z]|$))|(^|[^a-z])lock(s|ed|ing)?([^a-z]|$)"
+    r"|prepush-gate|review-receipt|review-tier|(^|/)hooks/", re.I)
+CONFIG_ONLY = re.compile(r"^manifests/configs/[^/]+/applications/[^/]+/values\.ya?ml$")
+DOC_ONLY = re.compile(r"(^|/)docs/.*\.md$|\.md$", re.I)
+SECRET_REF = re.compile(r"^\+.*(secretRef|secretKeyRef|remoteRef|ExternalSecret)", re.M)
 LOCKFILE = re.compile(r"(^|/)(Gemfile\.lock|pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$|\.lock$")
+GENERATED = re.compile(
+    r"(^|/)db/(schema\.rb|structure\.sql)$|(^|/)__snapshots__/|\.snap$"
+    r"|(^|/)openapi/|(^|/)(openapi|contracts?)[^/]*\.(json|ya?ml)$|(^|/)contracts?/.*\.(json|ya?ml)$|(^|/)generated/", re.I)
 
 
 def git(cwd, *args):
@@ -63,11 +99,17 @@ def tier(cwd, rng):
         a, d, path = row.split("\t", 2)
         if LOCKFILE.search(path):
             continue
-        lines += (int(a) if a.isdigit() else 0) + (int(d) if d.isdigit() else 0)
         paths.append(path)
+        if GENERATED.search(path):
+            continue
+        lines += (int(a) if a.isdigit() else 0) + (int(d) if d.isdigit() else 0)
     hit = next((p for p in paths if RISKY.search(p)), None)
     if lines > MAX_LINES:
         return "high", f"{lines} changed lines > {MAX_LINES}"
+    if paths and all(CONFIG_ONLY.search(p) for p in paths) and not SECRET_REF.search(git(cwd, "diff", "--no-renames", rng)):
+        return "low", f"config-only: {len(paths)} values.yaml file(s), no new secret reference (the operator 11-20: Codex only)"
+    if paths and all(DOC_ONLY.search(p) for p in paths):
+        return "low", f"docs-only: {len(paths)} markdown file(s) (eligible for proof-only)"
     if hit:
         return "high", f"risky path: {hit}"
     if key:
@@ -75,8 +117,132 @@ def tier(cwd, rng):
     return "low", f"{lines} changed lines in {len(paths)} files, no risky paths"
 
 
+def second_model(cwd, rng):
+    if flag_key(cwd):
+        return "required", f"flag-gated ({flag_key(cwd)}): needs second-model check"
+    stat = git(cwd, "diff", "--numstat", "--no-renames", rng)
+    paths = []
+    for row in stat.splitlines():
+        _, _, path = row.split("\t", 2)
+        if not LOCKFILE.search(path):
+            paths.append(path)
+    if paths and all(DOC_ONLY.search(p) for p in paths):
+        return "skip-opus-built", "docs-only: no second model needed"
+    hit = next((p for p in paths if CRITICAL_SECOND_MODEL.search(p)), None)
+    if hit:
+        return "required", f"critical path: {hit}"
+    return "skip-opus-built", f"non-critical high diff ({len(paths)} files): Opus built + Codex + CI review bot is sufficient"
+
+
+def proof_only(cwd, rng):
+    t, why = tier(cwd, rng)
+    if t != "low":
+        return "review", f"proof-only refused: tier is {t} ({why})"
+    stat = git(cwd, "diff", "--numstat", "--no-renames", rng)
+    lines, files = 0, 0
+    for row in stat.splitlines():
+        a, d, path = row.split("\t", 2)
+        if LOCKFILE.search(path) or is_test_path(path):
+            continue
+        files += 1
+        if GENERATED.search(path):
+            continue
+        lines += (int(a) if a.isdigit() else 0) + (int(d) if d.isdigit() else 0)
+    if lines > PROOF_ONLY_MAX:
+        return "review", f"proof-only refused: {lines} non-test lines > {PROOF_ONLY_MAX}"
+    top = git(cwd, "rev-parse", "--show-toplevel").strip()
+    ev = os.path.join(top, ".adw", "evidence.md")
+    if not (os.path.isfile(ev) and os.path.getsize(ev) >= 40):
+        return "review", "proof-only refused: missing or empty .adw/evidence.md (run validator/ui-qa proof first)"
+    return "proof-only", f"proof-only eligible: {lines} non-test lines in {files} files, low tier, .adw/evidence.md present"
+
+
+def fix_delta(cwd, base, head):
+    got = [subprocess.run(["git", "-C", cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                          capture_output=True, text=True).stdout.strip() for ref in (base, head)]
+    if not all(got):
+        return "review", f"fix delta: cannot resolve {base[:10]}..{head[:10]}"
+    b, h = got
+    anc = subprocess.run(["git", "-C", cwd, "merge-base", "--is-ancestor", b, h]).returncode == 0
+    if b == h or not anc:
+        return "review", f"fix delta: {b[:10]} is not an earlier commit of {h[:10]} (rebased or unrelated)"
+    lines, files = 0, 0
+    for row in git(cwd, "diff", "--numstat", "--no-renames", f"{b}..{h}").splitlines():
+        a, d, path = row.split("\t", 2)
+        if RISKY.search(path):
+            return "review", f"fix delta touches risky path {path}"
+        if is_test_path(path) or LOCKFILE.search(path):
+            continue
+        files += 1
+        if not GENERATED.search(path):
+            lines += (int(a) if a.isdigit() else 0) + (int(d) if d.isdigit() else 0)
+    if lines > FIX_DELTA_MAX:
+        return "review", f"fix delta {lines} lines > {FIX_DELTA_MAX} (tests excluded) since {b[:10]}"
+    return "small", f"fix delta {lines} lines in {files} files (tests excluded) since {b[:10]}, no risky paths"
+
+
+def codex_base(cwd, hist_path, head):
+    import json
+    try:
+        hist = json.load(open(hist_path))
+    except Exception:
+        return None
+    h = git(cwd, "rev-parse", head).strip()
+    main_ref = default_base(cwd)
+    for row in reversed(hist if isinstance(hist, list) else []):
+        sha = row.get("sha") or ""
+        if row.get("who") != "codex" or row.get("verdict") not in ("pass", "fail") or not sha or sha == h:
+            continue
+        def anc(a, b):
+            return subprocess.run(["git", "-C", cwd, "merge-base", "--is-ancestor", a, b], capture_output=True).returncode == 0
+        if anc(sha, h) and not anc(sha, main_ref):
+            return sha
+    return None
+
+
 def main(argv):
     argv = list(argv)
+    if len(argv) > 1 and argv[1] == "--second-model":
+        arg = argv[2] if len(argv) > 2 else "."
+        if ".." in arg:
+            cwd, rng = ".", arg
+        else:
+            cwd = arg
+            rng = git(cwd, "merge-base", default_base(cwd), "HEAD").strip() + "..HEAD"
+        t, why = second_model(cwd, rng)
+        print(t)
+        print(why)
+        return
+    if len(argv) > 1 and argv[1] == "--proof-only":
+        arg = argv[2] if len(argv) > 2 else "."
+        if ".." in arg:
+            cwd, rng = ".", arg
+        else:
+            cwd = arg
+            rng = git(cwd, "merge-base", default_base(cwd), "HEAD").strip() + "..HEAD"
+        t, why = proof_only(cwd, rng)
+        print(t)
+        print(why)
+        return
+    if len(argv) > 1 and argv[1] == "--fix-delta":
+        if len(argv) < 3:
+            sys.exit("review-tier: --fix-delta needs <base> [<head>]")
+        rest = argv[2:]
+        if rest[0] == "--history":
+            if len(rest) < 2:
+                sys.exit("review-tier: --fix-delta --history needs a file")
+            head = rest[2] if len(rest) > 2 else "HEAD"
+            base = codex_base(".", rest[1], head)
+            if not base:
+                print("review")
+                print("fix delta: no earlier Codex review of this branch's commits (rebased since, or none recorded)")
+                return
+        else:
+            base, head = rest[0], rest[1] if len(rest) > 1 else "HEAD"
+        t, why = fix_delta(".", base, head)
+        print(t)
+        print(why)
+        return
     key = None
     if "--flagged" in argv:
         i = argv.index("--flagged")
@@ -91,7 +257,7 @@ def main(argv):
             sys.exit("review-tier: --flagged needs a git checkout")
         with open(path, "w") as f:
             f.write(key + "\n")
-    if ".." in arg and not os.path.isdir(arg):
+    if ".." in arg:
         cwd, rng = ".", arg
     else:
         cwd = arg

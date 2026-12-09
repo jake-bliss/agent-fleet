@@ -142,6 +142,66 @@ CREATE TABLE IF NOT EXISTS turn_telemetry (
 );
 CREATE INDEX IF NOT EXISTS idx_turn_ts ON turn_telemetry(ts);
 CREATE INDEX IF NOT EXISTS idx_turn_role ON turn_telemetry(role, ts);
+
+
+CREATE TABLE IF NOT EXISTS skill_loads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    skill_path TEXT NOT NULL,
+    sha8 TEXT NOT NULL DEFAULT '',
+    bytes_read INTEGER NOT NULL DEFAULT 0,
+    load_count INTEGER NOT NULL DEFAULT 1,
+    ts REAL NOT NULL,
+    UNIQUE(session_id, skill_path, sha8)
+);
+CREATE INDEX IF NOT EXISTS idx_skill_loads_path ON skill_loads(skill_path, sha8);
+CREATE INDEX IF NOT EXISTS idx_skill_loads_ts ON skill_loads(ts);
+
+CREATE TABLE IF NOT EXISTS papercuts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_or_skill TEXT NOT NULL,
+    symptom TEXT NOT NULL,
+    workaround TEXT DEFAULT '',
+    host TEXT DEFAULT '',
+    agent TEXT DEFAULT '',
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','fixed','wontfix')),
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_papercuts_tool ON papercuts(tool_or_skill, status);
+
+CREATE TABLE IF NOT EXISTS verification_stamps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    ci_status TEXT NOT NULL DEFAULT 'none',
+    evidence_present INTEGER NOT NULL DEFAULT 0,
+    codex_verdict TEXT DEFAULT 'none',
+    second_verdict TEXT DEFAULT 'none',
+    tamper_flags TEXT DEFAULT '[]',
+    tamper_mode TEXT DEFAULT 'observe',
+    auto_fix_delta INTEGER NOT NULL DEFAULT 0,
+    bypass_reason TEXT DEFAULT '',
+    host TEXT DEFAULT '',
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vstamps_repo_ts ON verification_stamps(repo, ts);
+
+CREATE TABLE IF NOT EXISTS finding_dispositions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    branch TEXT DEFAULT '',
+    pr_number INTEGER,
+    reviewer TEXT NOT NULL,
+    disposition TEXT NOT NULL CHECK (disposition IN ('fixed','false_positive','pre_existing','flag_dark','accepted_risk','ignored')),
+    sev TEXT DEFAULT '',
+    file_line TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fdisp_rev_ts ON finding_dispositions(reviewer, ts);
 """
 
 

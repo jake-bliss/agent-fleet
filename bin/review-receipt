@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# review-receipt — record that a review pass cleared the current commit.
+# review-receipt.sh — record that a review pass cleared the current commit.
 #
 # The pre-push gate needs a codex review of the exact commit being pushed, and a
 # claude review of that commit or of an earlier state of the same work: an ancestor
@@ -10,33 +10,51 @@
 #
 # A `pass` must come from a real review's verdict file (--report), written by the
 # review itself: codex-review writes one beside its output; the `reviewer` agent and
-# claude-review write one with --write-report. The report must say pass and be for
+# claude-review.sh write one with --write-report. The report must say pass and be for
 # HEAD (or the same whole diff rebased; claude also accepts an ancestor on this branch).
 # `fail` never needs a report: recording a fail is never blocked.
 #
-#   review-receipt codex  pass --report ~/.cache/codex-review/<run>.md
-#   review-receipt claude pass "tenant scope miss; fixed" --report <verdict.json> --found 2 --unique 1 --sev high
-#   review-receipt claude pass --report <opus-fail.json> --fixed-by <codex-delta>.md
-#   review-receipt claude skip "low tier"   (refused unless review-tier says low for this diff)
-#   review-receipt codex  fail "missing tenant scope in Foo#bar"
-#   review-receipt --write-report <claude|codex> [--mode full|flag-check] [--sha S] [--since S] [--tool T] [--out F] [file|-]
+#   review-receipt.sh codex  pass --report ~/.cache/codex-review/<run>.md
+#   review-receipt.sh claude pass "tenant scope miss; fixed" --report <verdict.json> --found 2 --unique 1 --sev high
+#   review-receipt.sh claude pass --report <opus-fail.json> --fixed-by <codex-delta>.md
+#   review-receipt.sh claude skip "low tier"   (refused unless review-tier says low for this diff)
+#   review-receipt.sh codex  skip "fix delta 12 lines, tests+preflight"   (refused unless review-tier --fix-delta says small
+#                                                since the last Codex-reviewed commit of this branch)
+#   review-receipt.sh codex  fail "missing tenant scope in Foo#bar"
+#   review-receipt.sh codex  pass "risk the operator accepted" --report <codex fail report> --accepted-by d-xxxxxx [--pr N]
+#   review-receipt.sh neon  pass --report <neon verdict.json>   (no skip; a pass always needs a report)
+#   review-receipt.sh neon  pass --report <neon-fail.json> --fixed-by <codex-delta>.md
+#   review-receipt.sh neon  pass --report <neon-fail.json> --adjudication <dir of N<k>.json>
+#   review-receipt.sh --write-report <claude|codex|neon> [--mode full|flag-check] [--sha S] [--since S] [--tool T] [--out F] [file|-]
 #   (claude in a checkout marked flag-gated by review-tier --flagged must name --mode)
-#   review-receipt --show
-#   review-receipt --ledger [days]
+#   review-receipt.sh --show
+#   review-receipt.sh --ledger [days]
 #
 # --fixed-by: Opus said fail on an ancestor, and a passing Codex delta review
 # (codex-review --since <that sha>) of HEAD covers the fixes; records claude pass on HEAD.
 # --found = adjudicated-real findings from this reviewer, --unique = how many of those
 # the other model missed, --sev = worst of them (high|med|low|none). Every verdict is
-# also appended to $ADW_HOME/review-ledger.jsonl, which outlives pruned worktrees.
+# also appended to ~/.claude/adw/review-ledger.jsonl, which outlives pruned worktrees.
+#
+# neon: same matching as claude (exact, rebase, ancestor) plus --fixed-by. Each run_id is recorded once:
+# a replay, or a second receipt after a pass, is refused. --adjudication carries a failing report whose
+# blocking findings each have a Codex does-not-reproduce file registered in ~/.claude/adw/neon-adjudications.jsonl.
+#
+# --accepted-by: the latest verified Codex verdict on HEAD is a fail (recorded with this --report) and the operator's answer to
+# the ask accepts it (pr-ship codex_accept_refusal: by human, names this PR, chose accept or `ship <repo>#<n>@HEAD`).
+# The PR is --pr N, else the branch's PR; its GitHub head must be HEAD.
+# --no-pr: no PR exists yet (the pre-push deadlock: the gate wants the receipt, the PR needs the push). Allowed only when
+# GitHub confirms the branch has no PR; the ask must be answered by human, chose an `accept...` option, and name this branch
+# or HEAD's sha (>=10 chars). The ask cannot name a PR that does not exist; once the PR is opened pr-ship still needs an ask naming it.
 #
 set -euo pipefail
-case "${1:-}" in -h|--help|"") awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;; esac
 ADW_HOME="${ADW_HOME:-$HOME/.claude/adw}"
 LEDGER="$ADW_HOME/review-ledger.jsonl"
 REPORT_DIR="${ADW_REVIEW_REPORT_DIR:-$HOME/.cache/adw-reviews}"
 
-# REVIEW_RECEIPT_ENFORCE=1 refuses a pass recorded without --report; the default records it as "unverified": true.
+# ROLLOUT 2026-10-21: a pass with no --report still records, with a WARNING and
+# "unverified": true in the ledger. Flip the default below from 0 to 1 on or after
+# 2026-10-22 16:30Z to refuse it. The hook does not yet reject unverified receipts.
 ENFORCE_REPORT="${REVIEW_RECEIPT_ENFORCE:-0}"
 
 if [ "${1:-}" = "--ledger" ]; then
@@ -71,10 +89,29 @@ if [ "${1:-}" = "--show" ]; then
   [ -f "$RECEIPT" ] && cat "$RECEIPT" || echo "no receipt at $RECEIPT"; exit 0
 fi
 
+if [ "${1:-}" = "--reset-streak" ]; then
+  shift
+  REASON="${1:-}"
+  [ -n "$REASON" ] || { echo "usage: review-receipt --reset-streak \"<reason>\"" >&2; exit 2; }
+  HEAD_SHA=$(git rev-parse HEAD)
+  python3 - "$GITDIR/adw-review-history.json" "$HEAD_SHA" "$REASON" <<'RESETPY'
+import json, os, sys, time
+hp, sha, reason = sys.argv[1:4]
+hist = []
+if os.path.exists(hp):
+    try: hist = json.load(open(hp))
+    except Exception: hist = []
+hist.append({"who": "streak", "verdict": "reset", "sha": sha, "at": int(time.time()), "notes": reason})
+json.dump(hist[-200:], open(hp, "w"), indent=2)
+print(f"reset review fail streak for {sha[:10]}: {reason}")
+RESETPY
+  exit 0
+fi
+
 HEAD_SHA=$(git rev-parse HEAD)
 REPO=$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")
 BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || { git rev-parse --verify --quiet origin/main >/dev/null && echo origin/main; } || echo origin/master)
-# Same fingerprint as prepush-gate: git's raw diff (paths, modes, blob ids) of
+# Same fingerprint as prepush-gate.sh: git's raw diff (paths, modes, blob ids) of
 # <sha>'s branch against the default branch; identifies the same change after a rebase.
 patch_id() { local mb; mb=$(git merge-base "$BASE" "$1" 2>/dev/null) || return 0
              git diff --raw --no-abbrev --no-renames "$mb" "$1" | git hash-object --stdin; }
@@ -82,14 +119,14 @@ export -f patch_id; export BASE
 
 if [ "${1:-}" = "--write-report" ]; then
   shift
-  W_WHO="${1:?usage: review-receipt --write-report <claude|codex> [--sha S] [--since S] [--tool T] [--mode full|flag-check] [--out F] [file|-]}"; shift
-  case "$W_WHO" in claude|codex) ;; *) echo "reviewer must be claude or codex" >&2; exit 2 ;; esac
-  W_SHA="$HEAD_SHA"; W_SINCE=""; W_TOOL=""; W_OUT=""; W_IN="-"; W_MODE=""
+  W_WHO="${1:?usage: review-receipt.sh --write-report <claude|codex> [--sha S] [--since S] [--tool T] [--mode full|flag-check] [--out F] [file|-]}"; shift
+  case "$W_WHO" in claude|codex|neon) ;; *) echo "reviewer must be claude, codex or neon" >&2; exit 2 ;; esac
+  W_SHA="$HEAD_SHA"; W_SINCE=""; W_TOOL=""; W_OUT=""; W_IN="-"; W_MODE=""; W_SHA_GIVEN=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --mode) W_MODE="${2:?}"; shift 2
               case "$W_MODE" in full|flag-check) ;; *) echo "--mode must be full or flag-check" >&2; exit 2 ;; esac ;;
-      --sha) W_SHA=$(git rev-parse --verify "${2:?}^{commit}"); shift 2 ;;
+      --sha) W_SHA=$(git rev-parse --verify "${2:?}^{commit}"); W_SHA_GIVEN=1; shift 2 ;;
       --since) W_SINCE=$(git rev-parse --verify "${2:?}^{commit}"); shift 2 ;;
       --tool) W_TOOL="${2:?}"; shift 2 ;;
       --out) W_OUT="${2:?}"; shift 2 ;;
@@ -98,21 +135,23 @@ if [ "${1:-}" = "--write-report" ]; then
       *) W_IN="$1"; shift ;;
     esac
   done
+  [ "$W_WHO" != neon ] || [ "$W_MODE" != flag-check ] || { echo "neon has no flag-check mode" >&2; exit 2; }
   if [ -z "$W_MODE" ]; then
     if [ "$W_WHO" = claude ] && [ -f "$(git rev-parse --path-format=absolute --git-path adw-flagged)" ]; then
       echo "review-receipt: this checkout is flag-gated; name the review: --write-report claude --mode full|flag-check" >&2; exit 2
     fi
     W_MODE=full
   fi
-  [ -n "$W_TOOL" ] || W_TOOL=$([ "$W_WHO" = codex ] && echo codex-review || echo reviewer)
-  [ -n "$W_OUT" ] || W_OUT="$REPORT_DIR/$REPO/$W_WHO-${W_SHA:0:12}-$(date +%Y%m%d-%H%M%S)-$$.json"
+  [ -n "$W_TOOL" ] || W_TOOL=$(case "$W_WHO" in codex) echo codex-review ;; neon) echo neon-review ;; *) echo reviewer ;; esac)
+  [ "$W_WHO" = neon ] || [ -n "$W_OUT" ] || W_OUT="$REPORT_DIR/$REPO/$W_WHO-${W_SHA:0:12}-$(date +%Y%m%d-%H%M%S)-$$.json"
   W_PID=$(patch_id "$W_SHA")
   W_TMP=$(mktemp); trap 'rm -f "$W_TMP"' EXIT
   if [ "$W_IN" = "-" ]; then cat > "$W_TMP"; else cat "$W_IN" > "$W_TMP"; fi
-  mkdir -p "$(dirname "$W_OUT")"
-  python3 -I - "$W_WHO" "$W_SHA" "$W_SINCE" "$W_TOOL" "$W_OUT" "$W_PID" "$REPO" "$W_TMP" "$W_MODE" <<'PY'
-import json, os, re, sys, time
-who, sha, since, tool, out, pid, repo, src, mode = sys.argv[1:10]
+  [ -z "$W_OUT" ] || mkdir -p "$(dirname "$W_OUT")"
+  python3 -I - "$W_WHO" "$W_SHA" "$W_SINCE" "$W_TOOL" "$W_OUT" "$W_PID" "$REPO" "$W_TMP" "$W_MODE" "$W_SHA_GIVEN" "$REPORT_DIR" \
+    "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" <<'PY'
+import json, os, re, subprocess, sys, time
+who, sha, since, tool, out, pid, repo, src, mode, sha_given, report_dir, script_dir = sys.argv[1:13]
 text = open(src, errors="replace").read()
 def candidates(t):
     yield t
@@ -129,6 +168,31 @@ for c in candidates(text):
 if d is None:
     print("review-receipt: no machine-readable verdict (JSON with verdict + findings) in the input", file=sys.stderr)
     sys.exit(2)
+run_id = None
+if who == "neon":
+    sys.path.insert(0, script_dir)
+    import neon_schema
+    errs = neon_schema.errors(json.load(open(os.path.join(script_dir, "neon-review.schema.json"))), d)
+    fids = [f["id"] for f in d["findings"] if isinstance(f, dict) and "id" in f]
+    if len(fids) != len(set(fids)):
+        errs.append("$.findings: duplicate finding ids")
+    if errs:
+        print("review-receipt: neon verdict does not match neon-review.schema.json:", file=sys.stderr)
+        for e in errs[:10]: print(f"  {e}", file=sys.stderr)
+        sys.exit(2)
+    full = subprocess.run(["git", "rev-parse", "--verify", "--quiet", d["sha"] + "^{commit}"], capture_output=True, text=True)
+    if full.returncode:
+        print(f"review-receipt: neon verdict sha {d['sha']} is not a commit here", file=sys.stderr)
+        sys.exit(2)
+    nsha = full.stdout.strip()
+    if sha_given and nsha != sha:
+        print(f"review-receipt: --sha {sha[:10]} differs from the neon verdict sha {nsha[:10]}", file=sys.stderr)
+        sys.exit(2)
+    sha, run_id = nsha, d["run_id"]
+    pid = subprocess.run(["bash", "-c", 'patch_id "$1"', "_", sha], capture_output=True, text=True).stdout.strip()
+    if not out:
+        out = os.path.join(report_dir, repo, f"neon-{sha[:12]}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.json")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
 sevs = ("critical", "important", "suggestion", "nitpick")
 try:
     for f in d["findings"]:
@@ -140,12 +204,14 @@ blocking = [f for f in d["findings"] if f["severity"] == "critical"
             or (f["severity"] == "important" and f.get("confidence") == "high")]
 verdict = "fail" if blocking or d["verdict"] != "pass" else "pass"
 counts = {s: sum(1 for f in d["findings"] if f["severity"] == s) for s in sevs}
-findings = [{k: f.get(k) for k in ("file", "line", "severity", "confidence", "claim")} for f in d["findings"]]
+keys = ("id", "file", "line", "severity", "confidence", "claim") if who == "neon" else ("file", "line", "severity", "confidence", "claim")
+findings = [{k: f.get(k) for k in keys} for f in d["findings"]]
 rep = {"kind": "adw-review-verdict", "who": who, "tool": tool, "repo": repo, "sha": sha,
        "since": since or None, "patch_id": pid or None, "verdict": verdict,
        "reviewer_said": d["verdict"], "counts": counts, "blocking": len(blocking),
        "findings": findings, "at": int(time.time())}
 if mode == "flag-check": rep["mode"] = "flag-check"
+if run_id: rep["run_id"] = run_id
 json.dump(rep, open(out, "w"), indent=2)
 print(f"verdict file: {out}")
 print(f"  {who} {verdict} for {sha[:10]}  blocking={len(blocking)}  " + " ".join(f"{s}={counts[s]}" for s in sevs))
@@ -154,13 +220,13 @@ PY
   exit $?
 fi
 
-USAGE='usage: review-receipt <claude|codex> <pass|fail|skip> ["notes"] [--report F] [--fixed-by F] [--found N --unique N --sev S]'
+USAGE='usage: review-receipt.sh <claude|codex|neon> <pass|fail|skip> ["notes"] [--report F] [--fixed-by F] [--adjudication DIR] [--accepted-by ASK [--pr N | --no-pr]] [--found N --unique N --sev S]'
 WHO="${1:?$USAGE}"
 VERDICT="${2:?$USAGE}"
 shift 2
 NOTES=""
 if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then NOTES="$1"; shift; fi
-FOUND=""; UNIQUE=""; SEV=""; REPORT=""; FIXED_BY=""
+FOUND=""; UNIQUE=""; SEV=""; REPORT=""; FIXED_BY=""; ACCEPTED_BY=""; PR_NUM=""; NO_PR=""; ADJ_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --found) FOUND="${2:?}"; shift 2 ;;
@@ -168,40 +234,90 @@ while [ $# -gt 0 ]; do
     --sev) SEV="${2:?}"; shift 2 ;;
     --report) REPORT="${2:?}"; shift 2 ;;
     --fixed-by) FIXED_BY="${2:?}"; shift 2 ;;
+    --adjudication) ADJ_DIR="${2:?}"; shift 2 ;;
+    --accepted-by) ACCEPTED_BY="${2:?}"; shift 2 ;;
+    --no-pr) NO_PR=1; shift ;;
+    --pr) PR_NUM="${2:?}"; shift 2 ;;
     *) echo "unknown flag $1" >&2; exit 2 ;;
   esac
 done
 case "$SEV" in ""|high|med|low|none) ;; *) echo "--sev must be high|med|low|none" >&2; exit 2 ;; esac
 for n in "$FOUND" "$UNIQUE"; do case "$n" in ""|*[!0-9]*) [ -z "$n" ] || { echo "--found/--unique take integers" >&2; exit 2; } ;; esac; done
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
-case "$WHO" in claude|codex) ;; *) echo "reviewer must be claude or codex" >&2; exit 2 ;; esac
+case "$WHO" in claude|codex|neon) ;; *) echo "reviewer must be claude, codex or neon" >&2; exit 2 ;; esac
 case "$VERDICT" in pass|fail|skip) ;; *) echo "verdict must be pass, fail or skip" >&2; exit 2 ;; esac
+[ "$WHO" != neon ] || [ "$VERDICT" != skip ] || { echo "neon has no skip: run the neon review" >&2; exit 2; }
 TIER_BIN="${REVIEW_TIER:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/review-tier}"
 [ -x "$TIER_BIN" ] || TIER_BIN="$(command -v review-tier || true)"
-if [ "$VERDICT" = skip ]; then
-  [ "$WHO" = claude ] || { echo "only claude can be skipped" >&2; exit 2; }
+RR_CODEX_SKIP_MODE=""
+if [ "$VERDICT" = skip ] && [ "$WHO" = codex ]; then
+  case "$NOTES" in
+    "fix delta"*)
+      RR_CODEX_SKIP_MODE="fix-delta"
+      FD_OUT=$("$TIER_BIN" --fix-delta --history "$GITDIR/adw-review-history.json" HEAD) || exit 2
+      if [ "$(head -1 <<<"$FD_OUT")" != small ]; then
+        echo "review-receipt: REFUSED codex skip: $(tail -1 <<<"$FD_OUT"). Run codex-review diff --since <last reviewed sha>." >&2; exit 3
+      fi
+      NOTES="$NOTES ($(tail -1 <<<"$FD_OUT"))"
+      ;;
+    "proof-only"*)
+      RR_CODEX_SKIP_MODE="proof-only"
+      TIER_MB=$(git merge-base "$BASE" HEAD 2>/dev/null) || { echo "review-receipt: no merge base with $BASE; cannot tier" >&2; exit 2; }
+      PO_OUT=$("$TIER_BIN" --proof-only "$TIER_MB..HEAD") || exit 2
+      if [ "$(head -1 <<<"$PO_OUT")" != proof-only ]; then
+        echo "review-receipt: REFUSED codex proof-only skip: $(tail -1 <<<"$PO_OUT"). Run codex-review diff." >&2; exit 3
+      fi
+      NOTES="$NOTES ($(tail -1 <<<"$PO_OUT"))"
+      ;;
+    *)
+      echo 'codex skip requires "fix delta ..." (after round 1) or "proof-only ..." (Tier 0 <=250 non-test lines + .adw/evidence.md)' >&2; exit 2
+      ;;
+  esac
+elif [ "$VERDICT" = skip ]; then
   [ -n "$NOTES" ] || { echo "skip needs a reason: review-receipt claude skip \"<why>\"" >&2; exit 2; }
-  [ -n "$TIER_BIN" ] || { echo "review-receipt: review-tier not found; cannot tier" >&2; exit 2; }
   TIER_MB=$(git merge-base "$BASE" HEAD 2>/dev/null) || { echo "review-receipt: no merge base with $BASE; cannot tier" >&2; exit 2; }
   TIER_OUT=$("$TIER_BIN" "$TIER_MB..HEAD") || exit 2
   if [ "$(head -1 <<<"$TIER_OUT")" != low ]; then
-    echo "review-receipt: REFUSED claude skip: high tier ($(tail -1 <<<"$TIER_OUT")). Run the Opus review." >&2; exit 3
+    case "$NOTES" in
+      "opus-built"*)
+        SM_OUT=$("$TIER_BIN" --second-model "$TIER_MB..HEAD") || exit 2
+        if [ "$(head -1 <<<"$SM_OUT")" != skip-opus-built ]; then
+          echo "review-receipt: REFUSED claude skip: critical high tier ($(tail -1 <<<"$SM_OUT")). Run Neon/Opus review." >&2; exit 3
+        fi
+        RR_CODEX_SKIP_MODE="opus-built-noncritical"
+        NOTES="$NOTES ($(tail -1 <<<"$SM_OUT"))"
+        ;;
+      *)
+        echo "review-receipt: REFUSED claude skip: high tier ($(tail -1 <<<"$TIER_OUT")). Run the Opus review." >&2; exit 3
+        ;;
+    esac
   fi
 fi
-[ -z "$FIXED_BY" ] || [ "$WHO" = claude ] || { echo "--fixed-by only applies to claude" >&2; exit 2; }
+[ -z "$FIXED_BY" ] || [ "$WHO" = claude ] || [ "$WHO" = neon ] || { echo "--fixed-by only applies to claude or neon" >&2; exit 2; }
+if [ -n "$ADJ_DIR" ]; then
+  [ "$WHO" = neon ] && [ "$VERDICT" = pass ] && [ -n "$REPORT" ] && [ -z "$FIXED_BY" ] || { echo "--adjudication only applies to: review-receipt neon pass --report <neon fail report> --adjudication <dir> (not with --fixed-by)" >&2; exit 2; }
+fi
 [ -z "$FIXED_BY" ] || [ -n "$REPORT" ] || { echo "--fixed-by needs --report <the Opus verdict file>" >&2; exit 2; }
+if [ -n "$ACCEPTED_BY" ]; then
+  [ "$WHO" = codex ] && [ "$VERDICT" = pass ] && [ -n "$REPORT" ] || { echo "--accepted-by only applies to: review-receipt codex pass --report <the codex fail report> --accepted-by <ask>" >&2; exit 2; }
+  case "$ACCEPTED_BY" in d-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "--accepted-by takes an adw-ask id (d-xxxxxx)" >&2; exit 2 ;; esac
+  case "$PR_NUM" in ""|*[!0-9]*) [ -z "$PR_NUM" ] || { echo "--pr takes a PR number" >&2; exit 2; } ;; esac
+fi
+[ -z "$NO_PR" ] || { [ -n "$ACCEPTED_BY" ] && [ -z "$PR_NUM" ]; } || { echo "--no-pr only applies with --accepted-by and without --pr" >&2; exit 2; }
+[ -z "$PR_NUM" ] || [ -n "$ACCEPTED_BY" ] || { echo "--pr only applies with --accepted-by" >&2; exit 2; }
+export RR_SELF="${BASH_SOURCE[0]}" RR_ACCEPTED_BY="$ACCEPTED_BY" RR_PR="$PR_NUM" RR_NO_PR="$NO_PR" RR_CODEX_SKIP_MODE="$RR_CODEX_SKIP_MODE" RR_PR_SHIP="${REVIEW_RECEIPT_PR_SHIP:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pr-ship}"
 
 PATCH_ID=$(patch_id "$HEAD_SHA")
 MB=$(git merge-base "$BASE" HEAD 2>/dev/null || true)
-SIZE=$(git diff --numstat --no-renames "${MB:-HEAD}" HEAD 2>/dev/null | awk '{a+=$1; d+=$2} END {print a+d+0}')
 BRANCH_SHAS=$(git rev-list --max-count=200 ${MB:+$MB..}HEAD 2>/dev/null | tr '\n' ' ' || true)
+SIZE=$(git diff --numstat --no-renames "${MB:-HEAD}" HEAD 2>/dev/null | awk '{a+=$1; d+=$2} END {print a+d+0}')
 
 python3 - "$RECEIPT" "$HEAD_SHA" "$WHO" "$VERDICT" "$NOTES" "$GITDIR/adw-review-history.json" "$PATCH_ID" \
-  "$LEDGER" "$REPO" "$BRANCH" "$FOUND" "$UNIQUE" "$SEV" "$REPORT" "$FIXED_BY" "$ENFORCE_REPORT" "$BRANCH_SHAS" "$SIZE" "$TIER_BIN" "$MB" <<'PY'
+  "$LEDGER" "$REPO" "$BRANCH" "$FOUND" "$UNIQUE" "$SEV" "$REPORT" "$FIXED_BY" "$ENFORCE_REPORT" "$BRANCH_SHAS" "$SIZE" "$TIER_BIN" "$MB" "$ADJ_DIR" <<'PY'
 import json, os, subprocess, sys, time
 path, sha, who, verdict, notes, hist_path, patch_id = sys.argv[1:8]
 ledger, repo, branch, found, unique, sev, report, fixed_by, enforce, branch_shas, size = sys.argv[8:19]
-tier_bin, merge_base = sys.argv[19:21]
+tier_bin, merge_base, adj_dir = sys.argv[19:22]
 branch_shas = set(branch_shas.split())
 
 def refuse(msg, *more):
@@ -222,7 +338,7 @@ def load(p, label):
         if isinstance(d, dict) and d.get("kind") == "adw-review-verdict":
             return d, os.path.abspath(t)
     refuse(f"{label} {p} is not a review verdict file",
-           "codex-review prints the path (output: ...); the reviewer agent / claude-review print 'verdict file: ...'.")
+           "codex-review prints the path (output: ...); the reviewer agent / claude-review.sh print 'verdict file: ...'.")
 
 def n_blocking(d):
     return max(int(d.get("blocking") or 0), sum(1 for f in d.get("findings", []) if f.get("severity") == "critical"
@@ -244,23 +360,157 @@ def matches_head(d):
     return None
 
 record_sha, via, unverified, report_path, record_pid, mode, confirms = sha, None, False, None, patch_id, None, None
+run_id, finding_ids = None, None
+ADJ_LEDGER = os.path.join(os.environ.get("ADW_HOME") or os.path.expanduser("~/.claude/adw"), "neon-adjudications.jsonl")
+
+def jsonl(p):
+    try:
+        lines = open(p).read().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for ln in lines:
+        try: rows.append(json.loads(ln))
+        except ValueError: pass
+    return rows
+
+def neon_replay(rid, plain_pass):
+    prior = [r for r in jsonl(ledger) if r.get("who") == "neon" and r.get("run_id") == rid]
+    if any(r.get("verdict") == "pass" for r in prior):
+        refuse(f"neon run {rid} already has a pass")
+    if any(r.get("verdict") == verdict for r in prior):
+        refuse(f"neon run {rid} already has a {verdict} receipt")
+    if plain_pass and prior:
+        refuse(f"neon run {rid} already failed; a pass needs --fixed-by or --adjudication")
+
+def check_adjudications(d, report_path):
+    import hashlib, re
+    sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ["RR_SELF"])))
+    import neon_schema
+    schema = json.load(open(os.path.join(os.path.dirname(os.path.realpath(os.environ["RR_SELF"])), "neon-adjudication.schema.json")))
+    all_ids = [f.get("id") for f in d.get("findings", [])]
+    if len(all_ids) != len(set(all_ids)):
+        refuse("the neon report has duplicate finding ids", f"report: {report_path}")
+    blocking = [f for f in d.get("findings", []) if f.get("severity") == "critical"
+                or (f.get("severity") == "important" and f.get("confidence") == "high")]
+    ids = [f.get("id") for f in blocking]
+    claims = {f.get("id"): f.get("claim") for f in blocking}
+    if not ids:
+        refuse("the neon report is a fail with no blocking finding; there is nothing to adjudicate", f"report: {report_path}")
+    rows = jsonl(ADJ_LEDGER)
+    bad = []
+    for fid in ids:
+        if not isinstance(fid, str) or not re.fullmatch(r"N[0-9]+", fid):
+            bad.append(f"{fid!r}: not a finding id"); continue
+        p = os.path.join(os.path.expanduser(adj_dir), fid + ".json")
+        try:
+            raw = open(p, "rb").read(); a = json.loads(raw)
+        except (OSError, ValueError):
+            bad.append(f"{fid}: missing or unreadable {p}"); continue
+        errs = neon_schema.errors(schema, a)
+        if errs:
+            bad.append(f"{fid}: schema: {errs[0]}"); continue
+        for k, want in (("run_id", d.get("run_id")), ("sha", d.get("sha")), ("finding_id", fid)):
+            if a.get(k) != want: bad.append(f"{fid}: {k} {a.get(k)!r} != report {want!r}")
+        if a.get("claim") != claims[fid]:
+            bad.append(f"{fid}: claim differs from the report finding's claim")
+        if a.get("result") != "does-not-reproduce":
+            bad.append(f"{fid}: result is {a.get('result')}"); continue
+        digest = hashlib.sha256(raw).hexdigest()
+        if not any(r.get("run_id") == a.get("run_id") and r.get("sha") == a.get("sha") and r.get("finding_id") == fid
+                   and r.get("sha256") == digest and r.get("raw") and os.path.exists(os.path.expanduser(r["raw"])) for r in rows):
+            bad.append(f"{fid}: no matching row (run_id, sha, finding_id, sha256, existing raw) in {ADJ_LEDGER}")
+    if bad:
+        refuse("adjudication not accepted", *bad)
+    return ids
+accepted_by = os.environ.get("RR_ACCEPTED_BY") or None
+
+def accept_codex_fail(d, report_path):
+    import importlib.machinery, importlib.util
+    if says_pass(d):
+        refuse("the report already passes; record it without --accepted-by", f"report: {report_path}")
+    if d.get("sha") != sha:
+        refuse("--accepted-by carries only a Codex fail of this exact commit",
+               f"report sha: {str(d.get('sha'))[:10]}   HEAD: {sha[:10]}")
+    loader = importlib.machinery.SourceFileLoader("pr_ship", os.environ["RR_PR_SHIP"])
+    ship = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_ship", loader))
+    loader.exec_module(ship)
+    last = ship.latest_codex_row(sha, ledger)
+    if not last or last["verdict"] != "fail" or not last.get("report"):
+        refuse(f"the latest verified Codex verdict on {sha[:10]} is {last['verdict'] if last else 'none'}, not a fail with a report",
+               f'record the fail first: review-receipt codex fail "<finding>" --report {report_path}')
+    if load(last["report"], "ledger fail report")[1] != report_path:
+        refuse("--report is not the report of the latest Codex fail on this commit",
+               f"ledger: {last['report']}", f"given: {report_path}")
+    try:
+        repo_full = ship.ps.default_repo()
+    except Exception as exc:
+        refuse(str(exc))
+    ref = os.environ.get("RR_PR") or branch
+    if os.environ.get("RR_NO_PR"):
+        lst = subprocess.run(["gh", "pr", "list", "-R", repo_full, "--head", branch, "--state", "all", "--json", "number"],
+                             capture_output=True, text=True)
+        try:
+            prs = json.loads(lst.stdout) if lst.returncode == 0 else None
+        except ValueError:
+            prs = None
+        if prs is None:
+            refuse(f"cannot list PRs for branch {branch} on {repo_full}", (lst.stderr.strip().splitlines() or [""])[-1])
+        if prs:
+            refuse(f"--no-pr: branch {branch} already has PR #{prs[0]['number']}; use --pr {prs[0]['number']}")
+        why = ship.codex_accept_refusal_branch(accepted_by, repo_full, branch, sha)
+        if why:
+            refuse(why)
+        return
+    pr = subprocess.run(["gh", "pr", "view", ref, "-R", repo_full, "--json", "number,headRefOid,state"],
+                        capture_output=True, text=True)
+    try:
+        info = json.loads(pr.stdout) if pr.returncode == 0 else None
+    except ValueError:
+        info = None
+    if not info:
+        refuse(f"cannot read PR {ref} on {repo_full}", (pr.stderr.strip().splitlines() or [""])[-1])
+    head_oid = str(info.get("headRefOid") or "")
+    if head_oid != sha and subprocess.run(["git", "merge-base", "--is-ancestor", head_oid, sha],
+                                          capture_output=True).returncode != 0:
+        refuse(f"PR #{info.get('number')} head is {head_oid[:10]}, and HEAD {sha[:10]} does not descend from it")
+    why = ship.codex_accept_refusal(accepted_by, repo_full, int(info["number"]), sha)
+    if why:
+        refuse(why)
 if verdict == "skip":
-    pass
+    if who == "codex":
+        mode = os.environ.get("RR_CODEX_SKIP_MODE") or "fix-delta"
+    elif who == "claude" and os.environ.get("RR_CODEX_SKIP_MODE") == "opus-built-noncritical":
+        mode = "opus-built-noncritical"
 elif verdict == "pass":
     if not report:
+        if who == "neon":
+            refuse("no --report. A neon pass must come from a neon verdict file (review-receipt --write-report neon).")
         if enforce == "1":
             refuse("no --report. A pass must come from a review's verdict file.",
                    "codex: review-receipt codex pass --report <codex-review output .md>",
                    "claude: review-receipt claude pass --report <verdict file the reviewer printed>")
         bar = "!" * 78
         print(f"\033[1;31m{bar}\nWARNING: {who} pass recorded WITHOUT a review report (unverified).\n"
-              f"Pass --report <verdict file> from the real review (REVIEW_RECEIPT_ENFORCE=1 refuses this).\n"
+              f"From 2026-10-22 this is refused. Pass --report <verdict file> from the real review.\n"
               f"Flagged \"unverified\": true in {ledger}.\n{bar}\033[0m", file=sys.stderr)
         unverified = True
     else:
         d, report_path = load(report, "--report")
         if d.get("who") != who:
             refuse(f"report is a {d.get('who')} review, not {who}", f"report: {report_path}")
+        if who == "neon":
+            run_id = d.get("run_id")
+            if not run_id:
+                refuse("the neon report carries no run_id", f"report: {report_path}")
+            neon_replay(run_id, not fixed_by and not adj_dir)
+        if fixed_by and says_pass(d):
+            refuse("--fixed-by needs a failing report; this one passes", f"report: {report_path}")
+        if adj_dir and says_pass(d):
+            refuse("--adjudication needs a failing neon report; this one passes", f"report: {report_path}")
+        if accepted_by:
+            accept_codex_fail(d, report_path)
+            via = "human-accepted"
         mode = d.get("mode")
         if mode == "flag-check" and (fixed_by or not says_pass(d) or not matches_head(d)):
             refuse("a flag-check review covers only the commit it reviewed (or a pure rebase of it)",
@@ -273,7 +523,7 @@ elif verdict == "pass":
             if t.stdout.split()[0] == "high":
                 try: prior = json.load(open(hist_path))
                 except Exception: prior = []
-                full = [h for h in prior if h.get("who") == "claude" and h.get("verdict") in ("pass", "fail")
+                full = [h for h in prior if h.get("who") in ("claude", "neon") and h.get("verdict") in ("pass", "fail")
                         and h.get("mode") in (None, "full") and not h.get("unverified")
                         and (h.get("sha") == sha or h.get("sha") in branch_shas or (h.get("patch_id") and h.get("patch_id") == patch_id))]
                 if not full or full[-1]["verdict"] != "pass":
@@ -281,11 +531,17 @@ elif verdict == "pass":
                            t.stdout.strip().splitlines()[-1],
                            "run the full Opus review first, or carry a fail with --fixed-by; a flag-check pass then only confirms flag coverage")
                 confirms = "flag-coverage"
-        if not says_pass(d):
+        if not says_pass(d) and not accepted_by and adj_dir:
+            if matches_head(d) is None:
+                refuse("an adjudicated report must be for HEAD or the same diff rebased",
+                       f"report sha: {str(d.get('sha'))[:10]}   HEAD: {sha[:10]}")
+            finding_ids = check_adjudications(d, report_path)
+            via = "adjudicated"
+        elif not says_pass(d) and not accepted_by:
             if not fixed_by:
                 refuse(f"the review itself does not pass (verdict={d.get('verdict')}, blocking findings={n_blocking(d)})",
                        f"report: {report_path}",
-                       "claude only: after the fixes, a passing codex-review --since <reviewed sha> of HEAD can carry it: --fixed-by <that output>")
+                       "claude or neon only: after the fixes, a passing codex-review --since <reviewed sha> of HEAD can carry it: --fixed-by <that output>")
             c, fixed_path = load(fixed_by, "--fixed-by")
             if c.get("who") != "codex" or not says_pass(c):
                 refuse("--fixed-by must be a passing codex review", f"fixed-by: {fixed_path}")
@@ -305,8 +561,13 @@ elif verdict == "pass":
             if m == "rebase":
                 via = "rebase"
             elif m is None:
-                if who == "claude" and d.get("sha") in branch_shas:
+                rp = pid_of(d) if who in ("claude", "neon") else ""
+                hit = next((c for c in branch_shas if rp and subprocess.run(["bash", "-c", 'patch_id "$1"', "_", c],
+                            capture_output=True, text=True).stdout.strip() == rp), None) if rp else None
+                if who in ("claude", "neon") and d.get("sha") in branch_shas:
                     record_sha, via, record_pid = d["sha"], "ancestor", pid_of(d)
+                elif hit:
+                    record_sha, via, record_pid = hit, "ancestor-rebase", rp
                 else:
                     refuse("report is for a different commit",
                            f"report sha: {str(d.get('sha'))[:10]}   HEAD: {sha[:10]}",
@@ -315,29 +576,75 @@ elif verdict == "pass":
             cnt = d.get("counts") or {}
             notes = "report: " + " ".join(f"{k[0].upper()}={v}" for k, v in cnt.items())
 elif report:
-    report_path = os.path.abspath(os.path.expanduser(report))
+    if who == "neon":
+        d, report_path = load(report, "--report")
+        if d.get("who") != "neon":
+            refuse(f"report is a {d.get('who')} review, not neon", f"report: {report_path}")
+        run_id = d.get("run_id")
+        if run_id:
+            neon_replay(run_id, False)
+    else:
+        report_path = os.path.abspath(os.path.expanduser(report))
+
+hist = []
+if os.path.exists(hist_path):
+    try: hist = json.load(open(hist_path))
+    except Exception: hist = []
+
+if os.environ.get("ADW_DUP_REVIEW_GUARD", "on") != "off" and who in ("claude", "neon") and verdict in ("pass", "fail") and mode != "flag-check":
+    other = "neon" if who == "claude" else "claude"
+    other_rows = [
+        h for h in hist
+        if h.get("who") == other
+        and h.get("verdict") in ("pass", "fail")
+        and h.get("mode") != "flag-check"
+        and (h.get("sha") == sha or h.get("sha") in branch_shas)
+    ]
+    if other_rows and other_rows[-1].get("verdict") == "pass":
+        refuse(
+            f"{other} already passed on this branch lineage — do not stack duplicate {who} review on top of {other}",
+            "Set ADW_DUP_REVIEW_GUARD=off to override if intentionally re-reviewing with a second model.",
+        )
 
 now = int(time.time())
 os.makedirs(os.path.dirname(ledger), exist_ok=True)
 entry = {"at": now, "repo": repo, "branch": branch, "sha": record_sha, "who": who,
          "verdict": verdict, "found": int(found) if found else None,
          "unique": int(unique) if unique else None, "sev": sev or None, "notes": notes,
-         "report": report_path}
+         "report": report_path, "size": int(size or 0)}
+if record_pid: entry["patch_id"] = record_pid
 if via: entry["via"] = via
+if run_id: entry["run_id"] = run_id
+if finding_ids: entry["finding_ids"] = finding_ids
 if mode: entry["mode"] = mode
 if confirms: entry["confirms"] = confirms
+if accepted_by: entry["accepted_by"] = accepted_by
 if unverified: entry["unverified"] = True
+strike_halt = 0
+if verdict == "fail" and os.environ.get("ADW_STRIKE_CAP", "on") != "off":
+    streak = 1
+    for h in reversed(hist):
+        if h.get("who") == "streak" and h.get("verdict") == "reset":
+            break
+        if h.get("verdict") == "pass":
+            break
+        if h.get("verdict") == "fail":
+            streak += 1
+    if streak >= 3:
+        strike_halt = streak
+        entry["strike_halt"] = streak
+
 with open(ledger, "a") as f:
     f.write(json.dumps(entry) + "\n")
-hist = []
-if os.path.exists(hist_path):
-    try: hist = json.load(open(hist_path))
-    except Exception: hist = []
 row = {"who": who, "verdict": verdict, "sha": record_sha,
        "patch_id": record_pid, "at": now, "notes": notes}
 if mode: row["mode"] = mode
+if run_id: row["run_id"] = run_id
+if finding_ids: row["finding_ids"] = finding_ids
 if confirms: row["confirms"] = confirms
+if accepted_by: row["accepted_by"] = accepted_by
 if unverified: row["unverified"] = True
+if strike_halt: row["strike_halt"] = strike_halt
 hist.append(row)
 json.dump(hist[-200:], open(hist_path, "w"), indent=2)
 if record_sha == sha:
@@ -352,4 +659,12 @@ if record_sha == sha:
     json.dump(d, open(path, "w"), indent=2)
 tag = " (UNVERIFIED)" if unverified else (f" via {via}" if via else "")
 print(f"recorded {who}={verdict} for {record_sha[:10]}{tag}")
+if strike_halt:
+    print(
+        f"\033[31mreview-receipt: STRIKE {strike_halt}/3 — HARD HALT: {strike_halt} consecutive review fails on branch {branch}.\033[0m\n"
+        f"  STOP silent fix loops. File an adw-ask (kind=fix-streak) for architectural intervention,\n"
+        f"  then clear the streak with: review-receipt --reset-streak \"<decision>\" (or ADW_STRIKE_CAP=off).",
+        file=sys.stderr,
+    )
+    sys.exit(4)
 PY

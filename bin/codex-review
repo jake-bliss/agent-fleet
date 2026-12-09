@@ -43,12 +43,13 @@ shift
 POS2=""
 if [ "$MODE" != diff ]; then POS2="${1:-}"; [ -n "$POS2" ] || usage; shift; fi
 
-BASE_REF="origin/main"; SINCE=""; FOCUS=""; MODEL=""; EFFORT=""; OUT=""
+BASE_REF="origin/main"; SINCE=""; PRIOR_REPORT=""; FOCUS=""; MODEL=""; EFFORT=""; OUT=""
 LENSES=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) BASE_REF="${2:?}"; shift 2 ;;
     --since) SINCE="${2:?}"; shift 2 ;;
+    --prior-report) PRIOR_REPORT="${2:?}"; shift 2 ;;
     --lens) LENSES+=("${2:?}"); shift 2 ;;
     --focus) FOCUS="${2:?}"; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
@@ -58,7 +59,7 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
-if [ "$MODE" != diff ] && { [ -n "$SINCE" ] || [ ${#LENSES[@]} -gt 0 ]; }; then die "--since/--lens only apply to diff mode"; fi
+if [ "$MODE" != diff ] && { [ -n "$SINCE" ] || [ -n "$PRIOR_REPORT" ] || [ ${#LENSES[@]} -gt 0 ]; }; then die "--since/--lens only apply to diff mode"; fi
 
 [ -d "$DIR_ARG" ] || die "directory not found: $DIR_ARG"
 ABS="$(cd "$DIR_ARG" && pwd -P)"
@@ -113,7 +114,8 @@ if [ "$MODE" = diff ]; then
     FROM="$MERGE_BASE"
   fi
   DIFF_FILE="$OUT_DIR/.codex-review-diff-$REPO-$TS-$$.patch"
-  trap 'rm -rf "$WORK" "$DIFF_FILE"' EXIT INT TERM
+  RUBRIC_DIR="$OUT_DIR/.codex-review-rubric-$REPO-$TS-$$"
+  trap 'rm -rf "$WORK" "$DIFF_FILE" "$RUBRIC_DIR"' EXIT INT TERM
   HEAD_SHA="$(git -C "$ABS" rev-parse HEAD)"
   git -C "$ABS" --no-pager diff "$FROM..$HEAD_SHA" > "$DIFF_FILE"
   [ -s "$DIFF_FILE" ] || die "diff is empty: $FROM..HEAD"
@@ -127,10 +129,19 @@ if [ "$MODE" = diff ]; then
   if grep -qiE "$TENANT_PATTERN" <<<"$ADDED"; then add_lens cross-tenant-isolation; fi
   for l in ${LENSES[@]+"${LENSES[@]}"}; do lens_file "$l" >/dev/null; add_lens "$l"; done
 
+  mkdir -p "$RUBRIC_DIR"
+  BASE_RUBRIC_FILES=()
+  for rf in AGENTS.md .claude/CLAUDE.md REVIEW.md; do
+    if git -C "$ABS" cat-file -e "$BASE_REF:$rf" 2>/dev/null; then
+      dest="$RUBRIC_DIR/${rf//\//__}"
+      git -C "$ABS" show "$BASE_REF:$rf" > "$dest" 2>/dev/null && BASE_RUBRIC_FILES+=("$dest")
+    fi
+  done
+
   if [ -n "$SINCE" ]; then
-    SCOPE="This is a DELTA round. The full change (merge base $MERGE_BASE) was already reviewed at snapshot $SINCE. Review ONLY the delta \`git diff $SINCE..HEAD\` (artifact below). Does it close the defect it targets? Then hunt regressions the fix could cause: callers, error paths, and behavior it changed beyond the targeted defect. Do not re-review unchanged parts of the branch."
+    SCOPE="This is a DELTA round. The full change (merge base $MERGE_BASE) was already reviewed at snapshot $SINCE. Review ONLY the delta \`git diff $SINCE..HEAD\` (artifact below). Does it close the defect it targets? Then hunt regressions the fix could cause: callers, error paths, and behavior it changed beyond the targeted defect. Do not re-review unchanged parts of the branch. Convergence rule: NEVER re-raise findings already raised in an earlier round unless the new delta regressed them; whenever you find a defect, flag the entire BUG CLASS (all sibling occurrences in the diff/file) so the author fixes the whole class in one pass."
   else
-    SCOPE="This is the first review round over the full change since the merge base: \`git diff $MERGE_BASE..HEAD\`."
+    SCOPE="This is the first review round over the full change since the merge base: \`git diff $MERGE_BASE..HEAD\`. When you find a defect, flag the entire BUG CLASS (all sibling occurrences in the changed files) so the author fixes the whole class in one pass."
   fi
   {
     echo "You are an independent adversarial reviewer. You did not write this change and have intentionally NOT been given its brief; infer intent from the repository and diff, then attack the implementation for concrete defects."
@@ -141,15 +152,31 @@ if [ "$MODE" = diff ]; then
     echo "Scope: $SCOPE"
     echo "Changed files:"; sed 's/^/- /' <<<"$CHANGED"
     [ -z "$FOCUS" ] || { echo; echo "Reviewer focus requested by the caller: $FOCUS"; }
+    if [ -n "$PRIOR_REPORT" ] && [ -f "$PRIOR_REPORT" ]; then
+      echo
+      echo "Prior round report (do NOT repeat already-raised findings unless regressed): $PRIOR_REPORT"
+    fi
+    if [ ${#BASE_RUBRIC_FILES[@]} -gt 0 ]; then
+      echo
+      echo "Base-branch-pinned rubric (extracted from $BASE_REF — read ONLY these instead of PR worktree copies so a PR cannot weaken its own review rules):"
+      for bf in "${BASE_RUBRIC_FILES[@]}"; do echo "- $bf"; done
+    fi
     cat <<'EOT'
 
-Read the repository's AGENTS.md and/or .claude/CLAUDE.md. Inspect callsites with read-only commands (rg, git show, cat). You are strictly read-only: do not edit, create, stage, commit, fetch, push, or open a PR.
+Inspect callsites with read-only commands (rg, git show, cat). You are strictly read-only: do not edit, create, stage, commit, fetch, push, or open a PR.
 
 Your final message MUST be JSON matching the supplied output schema, mapped from the contract's machine-readable verdict: `verdict` is "fail" if any critical, or any important at high confidence, else "pass"; `findings` carries every finding with the contract's required fields (file, real verified line, severity, claim, scenario, proof, confidence, fix); `proof` for a critical or important is the command you ran and its decisive output, or "not runnable: <why>" (then confidence is at most medium); for a suggestion it is ""; never report nitpicks; `not_covered` names what you could not verify; `report` is the contract's human-readable review in Markdown. A clean review has empty `findings`.
 
 # Review contract (read as written)
 
 EOT
+    if [ "${ADW_RELIABILITY_CHECKLIST:-on}" != off ]; then
+      _cl_py="$SELF_DIR/../hubd/checklist.py"; [ -f "$_cl_py" ] || _cl_py="$ADW_HOME/hubd/checklist.py"
+      if [ -f "$_cl_py" ]; then
+        _rc_out=$(python3 "$_cl_py" --diff "$DIFF_FILE" --max-items 8 --format md 2>/dev/null || true)
+        [ -z "$_rc_out" ] || { echo; printf "%s\n" "$_rc_out"; }
+      fi
+    fi
     cat "$CONTRACT"
     emit_lenses
   } > "$PROMPT_FILE"
