@@ -50,8 +50,32 @@ def main():
     p_rs.add_argument("--print-only", action="store_true")
     p_sh = sub.add_parser("ship-telemetry")
     p_sh.add_argument("--hours", type=float, default=168.0)
+    p_sh.add_argument("--backfill-skills", action="store_true")
     p_ts = sub.add_parser("telemetry-summary")
     p_ts.add_argument("--days", type=float, default=7.0)
+    p_sr = sub.add_parser("skill-report")
+    p_sr.add_argument("--days", type=float, default=7.0)
+    p_sl = sub.add_parser("skill-lint")
+    p_sl.add_argument("--no-hosts", action="store_true")
+    p_sl.add_argument("--extra-hashes", default="", help="Optional JSON file mapping host -> {skill: sha8}")
+    p_ma = sub.add_parser("mcp-audit")
+    p_ma.add_argument("--days", type=float, default=7.0)
+    p_vr = sub.add_parser("verify-report")
+    p_vr.add_argument("--days", type=float, default=7.0)
+
+    p_kz = sub.add_parser("kaizen-digest")
+    p_kz.add_argument("--days", type=float, default=7.0)
+    p_kz.add_argument("--md", action="store_true")
+    p_kz.add_argument("--save", action="store_true")
+    p_fd = sub.add_parser("record-disposition")
+    p_fd.add_argument("repo")
+    p_fd.add_argument("reviewer")
+    p_fd.add_argument("disposition")
+    p_fd.add_argument("--pr", type=int, default=None)
+    p_fd.add_argument("--branch", default="")
+    p_fd.add_argument("--sev", default="")
+    p_fd.add_argument("--file-line", default="")
+    p_fd.add_argument("--note", default="")
     a = ap.parse_args()
 
     if a.cmd == "serve":
@@ -87,9 +111,40 @@ def main():
     elif a.cmd == "ship-telemetry":
         from hubd import telemetry_shipper
         res = telemetry_shipper.ship(hub_url=BASE, since_hours=a.hours)
+        if a.backfill_skills:
+            res["backfill_skills"] = telemetry_shipper.backfill_skill_loads(hub_url=BASE, since_hours=a.hours)
         code = 200
     elif a.cmd == "telemetry-summary":
         code, res = req("GET", f"/api/telemetry/summary?days={a.days}")
+    elif a.cmd == "skill-report":
+        code, res = req("GET", f"/api/skills/report?days={a.days}")
+    elif a.cmd == "skill-lint":
+        if a.extra_hashes:
+            from hubd import skills_obs
+            extra = json.loads(Path(a.extra_hashes).read_text())
+            res = skills_obs.skill_lint(hosts=None if a.no_hosts else skills_obs.DEFAULT_LINT_HOSTS, extra_host_hashes=extra)
+            code = 200
+        else:
+            code, res = req("GET", f"/api/skills/lint?hosts={0 if a.no_hosts else 1}")
+    elif a.cmd == "mcp-audit":
+        code, res = req("GET", f"/api/mcp/audit?days={a.days}")
+    elif a.cmd == "verify-report":
+        code, res = req("GET", f"/api/verify/report?days={a.days}")
+    elif a.cmd == "kaizen-digest":
+        code, res = req("GET", f"/api/kaizen/digest?days={a.days}")
+        if 200 <= code < 300 and isinstance(res, dict):
+            from hubd import kaizen
+            if a.save:
+                res["saved"] = kaizen.save_digest(res)
+            if a.md:
+                print(kaizen.format_markdown(res))
+                return 0
+    elif a.cmd == "record-disposition":
+        code, res = req("POST", "/api/verify/disposition", {
+            "repo": a.repo, "reviewer": a.reviewer, "disposition": a.disposition,
+            "pr_number": a.pr, "branch": a.branch, "sev": a.sev,
+            "file_line": a.file_line, "note": a.note,
+        })
     else:
         return 2
     print(json.dumps(res, indent=2) if isinstance(res, (dict, list)) else res)

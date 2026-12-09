@@ -357,7 +357,14 @@ Rules: \`run_id\` is "$RUN_ID", \`sha\` is "$RUN_SHA", \`reviewer\` is "neon"; f
 # Review contract (read as written)
 
 EOT
-    cat "$CONTRACT"
+    if [ "${ADW_RELIABILITY_CHECKLIST:-on}" != off ]; then
+    _cl_py="$SCRIPTS_DIR/../hubd/checklist.py"; [ -f "$_cl_py" ] || _cl_py="${ADW_HOME:-$HOME/.claude/adw}/hubd/checklist.py"
+    if [ -f "$_cl_py" ]; then
+      _rc_out=$(python3 "$_cl_py" --diff "$DIFF_FILE" --max-items 8 --format md 2>/dev/null || true)
+      [ -z "$_rc_out" ] || { echo; printf "%s\n" "$_rc_out"; }
+    fi
+  fi
+  cat "$CONTRACT"
   } > "$RUNDIR/prompt.md"
 
   build_settings "$DETACHED_WT" "$RUNDIR/settings.json" "$SRC_ABS"
@@ -458,12 +465,13 @@ esac
 
 DIR_ARG="${1:-}"; [ -n "$DIR_ARG" ] || usage
 shift
-BASE_REF="origin/main"; SINCE=""; FOCUS=""; OUT=""
+BASE_REF="origin/main"; SINCE=""; PRIOR_REPORT=""; FOCUS=""; OUT=""
 LENSES=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) BASE_REF="${2:?}"; shift 2 ;;
     --since) SINCE="${2:?}"; shift 2 ;;
+    --prior-report) PRIOR_REPORT="${2:?}"; shift 2 ;;
     --lens) LENSES+=("${2:?}"); shift 2 ;;
     --focus) FOCUS="${2:?}"; shift 2 ;;
     --timeout) TIMEOUT="${2:?}"; shift 2 ;;
@@ -530,10 +538,20 @@ if { [[ "$ABS" == *droplet* ]] || grep -qiE 'droplet' <<<"$CHANGED"; } && grep -
 for l in ${LENSES[@]+"${LENSES[@]}"}; do add_lens "$l"; done
 for l in "${SELECTED[@]}"; do [ -f "$LENS_DIR/$l.md" ] || die "missing lens file: $LENS_DIR/$l.md"; done
 
+RUBRIC_DIR="$RUNDIR/base-rubric"
+mkdir -p "$RUBRIC_DIR"
+BASE_RUBRIC_FILES=()
+for rf in AGENTS.md .claude/CLAUDE.md REVIEW.md; do
+  if git -C "$ABS" cat-file -e "$BASE_REF:$rf" 2>/dev/null; then
+    dest="$RUBRIC_DIR/${rf//\//__}"
+    git -C "$ABS" show "$BASE_REF:$rf" > "$dest" 2>/dev/null && BASE_RUBRIC_FILES+=("$dest")
+  fi
+done
+
 if [ -n "$SINCE" ]; then
-  SCOPE="This is a DELTA round. The full change (merge base $MERGE_BASE) was already reviewed at snapshot $SINCE. Review ONLY the delta \`git diff $SINCE..HEAD\` (artifact below). Does it close the defect it targets? Then hunt regressions the fix could cause: callers, error paths, and behavior it changed beyond the targeted defect. Do not re-review unchanged parts of the branch."
+  SCOPE="This is a DELTA round. The full change (merge base $MERGE_BASE) was already reviewed at snapshot $SINCE. Review ONLY the delta \`git diff $SINCE..HEAD\` (artifact below). Does it close the defect it targets? Then hunt regressions the fix could cause: callers, error paths, and behavior it changed beyond the targeted defect. Do not re-review unchanged parts of the branch. Convergence rule: NEVER re-raise findings already raised in an earlier round unless the new delta regressed them; whenever you find a defect, flag the entire BUG CLASS (all sibling occurrences in the diff/file) so the author fixes the whole class in one pass."
 else
-  SCOPE="This is the first review round over the full change since the merge base: \`git diff $MERGE_BASE..HEAD\`."
+  SCOPE="This is the first review round over the full change since the merge base: \`git diff $MERGE_BASE..HEAD\`. When you find a defect, flag the entire BUG CLASS (all sibling occurrences in the changed files) so the author fixes the whole class in one pass."
 fi
 RESULT="$RUNDIR/result.json"
 {
@@ -547,9 +565,18 @@ RESULT="$RUNDIR/result.json"
   echo "Scope: $SCOPE"
   echo "Changed files:"; sed 's/^/- /' <<<"$CHANGED"
   [ -z "$FOCUS" ] || { echo; echo "Reviewer focus requested by the caller: $FOCUS"; }
+  if [ -n "$PRIOR_REPORT" ] && [ -f "$PRIOR_REPORT" ]; then
+    echo
+    echo "Prior round report (do NOT repeat already-raised findings unless regressed): $PRIOR_REPORT"
+  fi
+  if [ ${#BASE_RUBRIC_FILES[@]} -gt 0 ]; then
+    echo
+    echo "Base-branch-pinned rubric (extracted from $BASE_REF — read ONLY these instead of PR worktree copies so a PR cannot weaken its own review rules):"
+    for bf in "${BASE_RUBRIC_FILES[@]}"; do echo "- $bf"; done
+  fi
   cat <<EOT
 
-Read the repository's AGENTS.md and/or .claude/CLAUDE.md. Inspect callsites with read-only commands (rg, git show, git grep, cat). You are strictly read-only: do not edit, create, stage, commit, fetch, push, or open a PR, and do not read .env or other secret files. The only file you write is the result file below.
+Inspect callsites with read-only commands (rg, git show, git grep, cat). You are strictly read-only: do not edit, create, stage, commit, fetch, push, or open a PR, and do not read .env or other secret files. The only file you write is the result file below.
 
 ## Output: a file, not a message
 When the review is finished, write ONE JSON object to this exact path with your file-write tool, then reply with the single word DONE:

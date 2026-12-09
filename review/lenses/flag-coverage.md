@@ -19,3 +19,5 @@ Check each of these:
 
 A path that runs with the flag off and changes behaviour is IMPORTANT at high confidence. Name the
 entry point and the flag-off request that reaches it.
+
+Name the flag-off test that proves behaviour matches `main` when `<FLAG_KEY>` is off; a missing flag-off test on a changed existing path is IMPORTANT at high confidence.

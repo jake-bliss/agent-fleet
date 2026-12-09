@@ -99,14 +99,8 @@ or the board buttons); on resume, reconcile and continue.
      dispatch before approval.
 4. **Dispatch** — `adw-lead-state reconcile <epic>` marks `ready` pending segments whose deps are all
    `merged`; `adw-lead-state ready <epic>` lists dispatchable ids (`max_parallel` minus in-flight). For
-   each: set status `building` and `builder`, then run `/adw <repo> <brief>` as a background
-   `adw-conductor` Agent (pin its model by full id in the agent file or the call; an alias can drift; its
-   round-1 `reviewer` stays on the strongest model), all in ONE message; say in the prompt whether its
-   builder is a worker or Codex. Each returns only: PR number, worktree path, risk tier, review verdict
-   + Known/deferred, any stop-early question verbatim. **Never** run a segment's `/adw` inline in the
-   lead session. A subagent can't ask the user: you file each of its questions as an `adw-ask` and
-   resume it with the answer via `SendMessage`. Write PR number + worktree into `graph.json`
-   (reconcile tracks it after). Dependent segments wait.
+   each: set status `building` and `builder`, then dispatch as a top-level proof-first `coder` herdr pane via
+   `adw-launch coder --name <seg-id> --cwd <repo-path> -- "/adw <repo> <brief>"` (so the Opus coder owns edits directly and delegates noisy I/O to `validator` / `ui-qa` / `haiku` scouts instead of nesting inside a subagent). Fall back to a background `adw-conductor` subagent only if `adw-launch` is unavailable. **Never** run a segment's `/adw` inline in the lead session. Write PR number + worktree into `graph.json` (reconcile tracks it after). Dependent segments wait.
 5. **Integrate → Gmerge + Greplan** — `adw-lead-state status <epic>`; present: building; `pr-open`
    **awaiting the user** (bot high-risk, out of rounds, or no bot — each its own `adw-ask`: merge /
    hold / force, with the open findings); merged on its own; blocked. Any surprise (lens finding

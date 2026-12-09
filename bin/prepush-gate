@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
 #
-# prepush-gate — installed as the repo's pre-push hook (see install-prepush-gate).
+# prepush-gate.sh — installed as .git/hooks/pre-push.
 #
 # Blocks a push until the commit being pushed has:
 #   - local CI green against THIS exact SHA          (ci-preflight)
 #   - a codex review of THIS SHA, or of the same diff before a pure rebase
 #                                                     (review-receipt codex pass)
 #   - a claude review of this SHA, of an ancestor of it, or of the same diff
-#     before a rebase                                 (review-receipt claude pass)
+#     before a rebase                                 (review-receipt claude pass),
+#     or, for a low-tier diff only, `review-receipt claude skip` (tier recomputed here)
+#   - or, for codex on a fix commit after round 1, `review-receipt codex skip "fix delta ..."` on THIS SHA when
+#     review-tier --fix-delta (recomputed here) says <= ~50 lines outside tests and no risky path since the last
+#     Codex-reviewed commit of this branch; preflight green on this SHA is already required above
 #
-# The first-model review carries forward to fix commits so the fix loop does not
-# re-spend it; the second-model review and CI stay exact-SHA, so every pushed line
-# has had one review and CI ran against exactly what ships. A newer claude FAIL on
-# this lineage overrides an older pass.
+# Why claude carries forward (2026-10-02): the fix loop is one Opus review, then
+# Sonnet fixes and Codex reviews the fixes. Requiring a fresh Opus review per fix
+# commit spent Claude usage re-reviewing code it had already passed. Codex stays
+# exact-SHA so every pushed line has had at least one review; CI stays exact-SHA
+# because a rebase changes what the code runs against.
 #
-# Verdicts live in adw-review-history.json in the git dir (review-receipt appends;
-# a new commit does not clear it). Deleting a ref, and pushing a commit already on
-# the remote, pass straight through. Escape hatch: `git push --no-verify`; see
-# docs/ci-gate.md for when that is acceptable.
+# A newer claude FAIL on this lineage overrides an older pass. Verdicts live in
+# adw-review-history.json (review-receipt appends; a new commit does not clear it).
+#
+# Deleting a ref, and pushing a commit already on the remote, pass straight
+# through. Escape hatch: `git push --no-verify`, under the CLAUDE.md rules only.
 #
 set -uo pipefail
-case "${1:-}" in -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;; esac
 GITDIR="$(git rev-parse --absolute-git-dir)"
 RECEIPT="$GITDIR/adw-receipt.json"
 HIST="$GITDIR/adw-review-history.json"
@@ -33,53 +38,96 @@ fail() {
   shift; for l in "$@"; do dim "  $l"; done
   dim ""
   dim "  ci-preflight                      run the repo's CI locally"
-  dim "  review-receipt claude pass '...' --report <verdict file>   record the first-model review (carries to later fix commits)"
-  dim "  review-receipt codex  pass '...' --report <codex-review output>   record the second-model review of this exact commit"
-  dim "  git push --no-verify              deliberate exception (docs/ci-gate.md)"
+  dim "  review-receipt claude pass '...' --report <verdict file>   the Opus review (carries to later fix commits)"
+  dim "  review-receipt codex  pass '...' --report <codex-review output>   the Codex review of this exact commit"
+  dim "  git push --no-verify              deliberate exception (CLAUDE.md rules)"
   exit 1
 }
 
 BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || { git rev-parse --verify --quiet origin/main >/dev/null && echo origin/main; } || echo origin/master)
+# Fingerprint of <sha>'s branch diff against the default branch: git's raw diff (path,
+# modes, full before/after blob ids for every changed file). Exact by construction --
+# whitespace, binary content, renames and modes all change it. A rebase keeps it only
+# when main did not touch the branch's files; when it did, re-review is the right call.
+# (Replaced two weaker schemes: patch-id ignores whitespace, and a hash of changed lines
+# dropped file names and binary content.)
 patch_id() { local mb; mb=$(git merge-base "$BASE" "$1" 2>/dev/null) || return 0
              git diff --raw --no-abbrev --no-renames "$mb" "$1" | git hash-object --stdin; }
 
-msg=""
-while read -r _local_ref local_sha _remote_ref remote_sha; do
-  [ "$local_sha" = "$ZERO" ] && continue
-  [ "$local_sha" = "$remote_sha" ] && continue
+APP_URL_RE='[:/]example-org/app(\.git)?/?$'
+PR_SHIP_BIN="${PR_SHIP_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pr-ship}"
+[ -x "$PR_SHIP_BIN" ] || PR_SHIP_BIN="$HOME/.claude/scripts/pr-ship"
 
-  [ -f "$RECEIPT" ] || fail "no preflight receipt for ${local_sha:0:10}"
-  read -r r_sha ci r_repo < <(python3 - "$RECEIPT" <<'PY'
+msg=""
+while read -r _local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$ZERO" ] && continue                      # branch deletion
+  [ "$local_sha" = "$remote_sha" ] && continue                # nothing new
+
+  # A repo PR with GitHub auto-merge armed merges whatever lands on its head without another gate,
+  # so auto-merge comes off before any new commit can reach it; failing to confirm blocks the push.
+  if [[ "$(printf %s "${2:-}" | tr A-Z a-z)" =~ $APP_URL_RE ]]; then
+    "$PR_SHIP_BIN" --disarm-for-push "${remote_ref#refs/heads/}" -R example-org/app >&2 </dev/null \
+      || fail "could not confirm auto-merge is off for ${remote_ref#refs/heads/}" \
+        "A PR with auto-merge armed would merge this push ungated. Check: pr-ship --disarm-for-push ${remote_ref#refs/heads/}" \
+        "This is NOT a gate fault: never --no-verify past it. Retry, or ask the first mate."
+  fi
+
+  repo_tier="${ADW_GATE_TIER:-$(python3 - "${CI_PARITY_CONFIG:-$HOME/.claude/adw/ci-parity.json}" "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || pwd)" <<'PY'
+import json, os, sys
+cfg_p, common = sys.argv[1], os.path.realpath(sys.argv[2])
+repo_root = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+try:
+    repos = json.load(open(cfg_p)).get("repos") or {}
+except Exception:
+    repos = {}
+for name, cfg in repos.items():
+    paths = [cfg.get("path")] + list(cfg.get("paths") or [])
+    for p in paths:
+        if p and os.path.realpath(os.path.expanduser(p)) == repo_root:
+            print(cfg.get("gate_tier", "full"))
+            sys.exit(0)
+print("full")
+PY
+)}"
+  if [ "$repo_tier" != remote ]; then
+    [ -f "$RECEIPT" ] || fail "no preflight receipt for ${local_sha:0:10}"
+    read -r r_sha ci r_repo < <(python3 - "$RECEIPT" <<'PY'
 import json, sys
 try: d = json.load(open(sys.argv[1]))
 except Exception: d = {}
 print(d.get("sha", "-"), d.get("ci", {}).get("status", "none"), d.get("repo") or "-")
 PY
 )
-  if [ "$ci" = fast-green ]; then
-    tier=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['repos'].get(sys.argv[2],{}).get('gate_tier','full'))" \
-      "${CI_PARITY_CONFIG:-${ADW_HOME:-$HOME/.claude/adw}/ci-parity.json}" "$r_repo" 2>/dev/null)
-    [ "$tier" = fast ] && ci=green
+    [ "$r_sha" = "$local_sha" ] || fail "local CI receipt is for a different commit" \
+      "receipt: ${r_sha:0:10}   pushing: ${local_sha:0:10}" "Re-run ci-preflight on this commit."
+    if [ "$ci" = fast-green ]; then
+      tier=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['repos'].get(sys.argv[2],{}).get('gate_tier','full'))" \
+        "${CI_PARITY_CONFIG:-$HOME/.claude/adw/ci-parity.json}" "$r_repo" 2>/dev/null)
+      [ "$tier" = fast ] && ci=green
+    fi
+    [ "$ci" = green ] || fail "local CI is '$ci' for ${local_sha:0:10}" \
+      "'partial' = --quick skipped the slow jobs. 'subset' = --only ran one job." \
+      "'empty' = every job was skipped, so nothing was verified." \
+      "Only a bare 'ci-preflight' run can clear this."
   fi
-  [ "$r_sha" = "$local_sha" ] || fail "local CI receipt is for a different commit" \
-    "receipt: ${r_sha:0:10}   pushing: ${local_sha:0:10}" "Re-run ci-preflight on this commit."
-  [ "$ci" = green ] || fail "local CI is '$ci' for ${local_sha:0:10}" \
-    "'partial' = --quick skipped the slow jobs. 'subset' = --only ran one job." \
-    "'empty' = every job was skipped, so nothing was verified." \
-    "'fast-green' passes only for a repo whose ci-parity entry sets gate_tier fast." \
-    "Only a bare 'ci-preflight' run can clear this."
 
+  # Receipts recorded before 2026-10-02 live only in adw-receipt.json; seed them so
+  # in-flight branches are not blocked by the switch to the history file.
   [ -f "$HIST" ] || echo '[]' > "$HIST"
+  # Candidates: every SHA in the history that is this commit or an ancestor of it,
+  # plus the branch fingerprint of every commit since the merge base (for rebases).
   head_pid=$(patch_id "$local_sha")
   mb=$(git merge-base "$BASE" "$local_sha" 2>/dev/null || echo "")
   lineage_pids=$(for c in $(git rev-list ${mb:+$mb..}"$local_sha" 2>/dev/null | head -50); do patch_id "$c"; done | sort -u)
+  # Only this branch's own commits (after the merge base) count: a pass recorded on a
+  # commit that is on main would otherwise clear any later branch built on top of it.
   ancestors=$(git rev-list ${mb:+$mb..}"$local_sha" 2>/dev/null)
 
   REVIEW_TIER_BIN="${REVIEW_TIER:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/review-tier}"
   [ -x "$REVIEW_TIER_BIN" ] || REVIEW_TIER_BIN="$(command -v review-tier || true)"
   tier_high=high
   if [ -n "$mb" ] && tier_out=$("$REVIEW_TIER_BIN" "$mb..$local_sha" 2>&1) && [ "$(head -1 <<<"$tier_out")" != high ]; then tier_high=nothigh; fi
-  read -r claude codex skip claude_mode < <(python3 - "$HIST" "$local_sha" "$head_pid" <<PY
+  read -r claude codex skip claude_mode codex_skip codex_proof_skip < <(python3 - "$HIST" "$local_sha" "$head_pid" <<PY
 import json, sys
 hist = json.load(open(sys.argv[1])); sha, head_pid = sys.argv[2], sys.argv[3]
 try:
@@ -92,7 +140,7 @@ except Exception:
 anc = set("""$ancestors""".split()); pids = set("""$lineage_pids""".split())
 def latest(who, ok):
     rows = [h for h in hist if h.get("who") == who and h.get("verdict") != "skip" and ok(h)]
-    return rows[-1]["verdict"] if rows else "none"
+    return rows[-1]["verdict"] if rows else "none"     # history is append-only: last wins
 # claude: this SHA, an ancestor, or a rebased copy of any state of this branch; a flag-check pass only this SHA or its rebase.
 def claude_ok(h):
     if h.get("mode") == "flag-check":
@@ -102,10 +150,21 @@ crows = [h for h in hist if h.get("who") == "claude" and h.get("verdict") != "sk
 if "$tier_high" == "high":
     crows = [h for h in crows if h.get("mode") != "flag-check"]
 claude, claude_mode = (crows[-1]["verdict"], crows[-1].get("mode") or "full") if crows else ("none", "-")
+full_ids = {id(h) for h in crows if h.get("mode") != "flag-check"}
+nrows = [h for h in hist if h.get("who") == "neon" and h.get("verdict") != "skip" and h.get("mode") != "flag-check" and claude_ok(h)]
+nids = {id(h) for h in nrows}
+decider = [h for h in hist if id(h) in full_ids or id(h) in nids]
+if decider and id(decider[-1]) in nids:
+    if decider[-1]["verdict"] == "pass" and claude != "pass":
+        claude, claude_mode = "pass", "full"
+    elif decider[-1]["verdict"] != "pass":
+        claude, claude_mode = decider[-1]["verdict"], "full"
 # codex: this SHA, or the same whole diff (a pure rebase).
 codex = latest("codex", lambda h: h["sha"] == sha or (head_pid and h.get("patch_id") == head_pid))
 skip = "yes" if any(h.get("who") == "claude" and h.get("verdict") == "skip" and (h["sha"] == sha or h["sha"] in anc or (h.get("patch_id") and h["patch_id"] in pids)) for h in hist) else "no"
-print(claude, codex, skip, claude_mode)
+codex_skip = "yes" if any(h.get("who") == "codex" and h.get("verdict") == "skip" and h.get("mode") == "fix-delta" and h["sha"] == sha for h in hist) else "no"
+codex_proof_skip = "yes" if any(h.get("who") == "codex" and h.get("verdict") == "skip" and h.get("mode") == "proof-only" and (h["sha"] == sha or (head_pid and h.get("patch_id") == head_pid)) for h in hist) else "no"
+print(claude, codex, skip, claude_mode, codex_skip, codex_proof_skip)
 PY
 )
   if [ "$claude" = pass ] && [ "$claude_mode" = flag-check ]; then
@@ -117,20 +176,178 @@ PY
   if [ "$claude" = none ] && [ "$skip" = yes ]; then
     [ -n "$mb" ] || fail "claude skip receipt refused: no merge base with $BASE" \
       "The tier cannot be computed without one; fetch origin or run review-receipt claude pass."
-    [ -n "$REVIEW_TIER_BIN" ] || fail "claude skip receipt refused: review-tier not found"
     tier_out=$("$REVIEW_TIER_BIN" "$mb..$local_sha" 2>&1)
     if [ "$(head -1 <<<"$tier_out")" = low ]; then
       claude=pass
     else
-      fail "claude skip receipt refused: this diff is not low tier" "$(tail -1 <<<"$tier_out")" \
-        "High tier needs a claude review: review-receipt claude pass ... --report <verdict file>"
+      sm_out=$("$REVIEW_TIER_BIN" --second-model "$mb..$local_sha" 2>&1)
+      has_ob_skip=$(python3 -c 'import json,sys; h=json.load(open(sys.argv[1])); print("yes" if any(x.get("who")=="claude" and x.get("verdict")=="skip" and x.get("mode")=="opus-built-noncritical" for x in h) else "no")' "$HIST" 2>/dev/null || echo no)
+      if [ "$has_ob_skip" = yes ] && [ "$(head -1 <<<"$sm_out")" = skip-opus-built ]; then
+        claude=pass
+      else
+        fail "claude skip receipt refused: this diff is not low tier" "$(tail -1 <<<"$tier_out")" \
+          "High tier needs an Opus review: review-receipt claude pass ... --report <verdict file>"
+      fi
     fi
   fi
   [ "$claude" = pass ] || fail "no passing claude review for this work (latest: $claude)" \
-    "A claude review of this commit or an ancestor of it is enough; a newer fail overrides it."
+    "needs claude or neon pass: an Opus or Neon full review of this commit or an ancestor of it is enough (Codex is still required); a newer fail overrides it."
+  if [ "$codex" = none ] && [ "$codex_skip" = yes ]; then
+    fd_out=$( (cd "$(git rev-parse --show-toplevel)" && "$REVIEW_TIER_BIN" --fix-delta --history "$HIST" "$local_sha") 2>&1)
+    if [ "$(head -1 <<<"$fd_out")" = small ]; then
+      codex=pass
+    else
+      fail "codex fix-delta skip refused" "$(tail -1 <<<"$fd_out")" \
+        "Over ~50 lines (tests excluded) or a risky path needs the Codex delta review: codex-review diff <worktree> --since <last reviewed sha>"
+    fi
+  fi
+  auto_fix_delta=0
+  if [ "$codex" = none ] && [ "$codex_skip" = no ] && [ "$codex_proof_skip" = no ] && [ "${ADW_AUTO_FIX_DELTA:-on}" != off ]; then
+    fd_out=$( (cd "$(git rev-parse --show-toplevel)" && "$REVIEW_TIER_BIN" --fix-delta --history "$HIST" "$local_sha") 2>&1 || true )
+    if [ "$(head -1 <<<"$fd_out")" = small ]; then
+      codex=pass
+      auto_fix_delta=1
+      dim "pre-push: auto-allowed small fix-delta since last Codex review (ADW_AUTO_FIX_DELTA=off to disable)"
+    fi
+  fi
+  if [ "$codex" = none ] && [ "$codex_proof_skip" = yes ]; then
+    [ -n "$mb" ] || fail "codex proof-only skip refused: no merge base with $BASE" "Fetch origin or run codex-review."
+    po_out=$( (cd "$(git rev-parse --show-toplevel)" && "$REVIEW_TIER_BIN" --proof-only "$mb..$local_sha") 2>&1)
+    if [ "$(head -1 <<<"$po_out")" = proof-only ]; then
+      codex=pass
+    else
+      fail "codex proof-only skip refused" "$(tail -1 <<<"$po_out")" \
+        "Only low-tier diffs <=250 non-test lines with .adw/evidence.md qualify; otherwise run codex-review diff <worktree>."
+    fi
+  fi
   [ "$codex" = pass ] || fail "no passing codex review of ${local_sha:0:10} (latest: $codex)" \
-    "Codex must review the exact commit pushed, fix commits included."
+    "Codex must review the exact commit pushed — fix commits included."
   msg="local CI green, claude review on this lineage, codex review of this commit"
+
+  if [ "${ADW_REVERT_CHECK:-warn}" != off ] && [ -n "${mb:-}" ]; then
+    python3 - "${mb}" "${local_sha}" "${ADW_REVERT_CHECK:-warn}" <<'BLOAT' || exit $?
+import re, subprocess, sys
+mb, head, mode = sys.argv[1:4]
+try:
+    out = subprocess.check_output(["git", "diff", "--numstat", f"{mb}..{head}"], text=True)
+except Exception:
+    sys.exit(0)
+app = test = 0
+for line in out.splitlines():
+    parts = line.split("\t")
+    if len(parts) != 3 or parts[0] == "-":
+        continue
+    n = int(parts[0])
+    if re.search(r"(^|/)(test|tests|spec|__tests__)/|(^|/)test_[^/]+\.py$|(_test\.rb|_spec\.rb|\.test\.[jt]sx?|\.spec\.[jt]sx?)$", parts[2]):
+        test += n
+    else:
+        app += n
+if app >= 20 and test > app * 2:
+    ratio = test / app
+    print(f"prepush-gate: [adw-test-bloat] +{test} test lines vs +{app} app lines ({ratio:.2f}x > 2.0x). Run 'adw-run-stage revert-check .' to trim non-essential tests.", file=sys.stderr)
+    if mode == "block":
+        sys.exit(1)
+BLOAT
+  fi
+
+  tamper_mode="${ADW_TAMPER_GATE:-observe}"
+  tamper_flags_json="[]"
+  if [ "$tamper_mode" != off ] && [ -n "${mb:-}" ]; then
+    tamper_flags_json=$(python3 - "${mb}" "${local_sha}" "${tamper_mode}" "${codex_skip}" "${codex_proof_skip}" "${auto_fix_delta}" <<'TAMPER'
+import json, os, re, subprocess, sys
+mb, head, mode, c_skip, c_proof, auto_fd = sys.argv[1:7]
+flags = []
+try:
+    names = subprocess.check_output(["git", "diff", "--name-only", f"{mb}..{head}"], text=True).splitlines()
+except Exception:
+    names = []
+rule_re = re.compile(r"(^|/)(\.rubocop[^/]*\.ya?ml|[^/]*_baseline\.(txt|ya?ml)|[^/]*_allowlist\.txt|AGENTS\.md|\.claude/CLAUDE\.md|REVIEW\.md)$")
+for n in names:
+    if rule_re.search(n):
+        flags.append(f"rule_file:{n}")
+test_re = re.compile(r"(^|/)(test|tests|spec|__tests__)/|(^|/)test_[^/]+\.py$|(_test\.rb|_spec\.rb|\.test\.[jt]sx?|\.spec\.[jt]sx?)$")
+skip_re = re.compile(r"\b(skip\b|xit\b|xdescribe\b|xcontext\b|it\.skip\b|test\.skip\b|describe\.skip\b|@unittest\.skip|pytest\.mark\.skip)")
+test_files = [n for n in names if test_re.search(n)]
+if test_files:
+    try:
+        diff = subprocess.check_output(["git", "diff", "-U0", f"{mb}..{head}", "--"] + test_files, text=True, errors="ignore")
+    except Exception:
+        diff = ""
+    cur = None
+    flagged_skip = set()
+    for ln in diff.splitlines():
+        if ln.startswith("+++ b/"):
+            cur = ln[6:]
+        elif ln.startswith("+") and not ln.startswith("+++") and cur and cur not in flagged_skip:
+            if skip_re.search(ln[1:]):
+                flagged_skip.add(cur)
+                flags.append(f"skipped_test:{cur}")
+if flags:
+    print(f"pre-push: [tamper-{mode}] flagged: {', '.join(flags)}", file=sys.stderr)
+    used_skip = (c_skip == "yes" or c_proof == "yes" or auto_fd == "1")
+    if mode == "enforce" and used_skip:
+        ev = ""
+        try:
+            top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+            ev_path = os.path.join(top, ".adw", "evidence.md")
+            if os.path.isfile(ev_path):
+                ev = open(ev_path, errors="ignore").read()
+        except Exception:
+            pass
+        if "TAMPER_JUSTIFICATION:" not in ev:
+            print("pre-push blocked: tamper detector (enforce) refused skip/auto-fix-delta without TAMPER_JUSTIFICATION: in .adw/evidence.md", file=sys.stderr)
+            sys.exit(1)
+print(json.dumps(flags))
+TAMPER
+    ) || exit $?
+  fi
+
+  if [ "${ADW_VERIFY_STAMP:-on}" != off ]; then
+    python3 - "${local_sha}" "${_local_ref}" "${codex}" "${claude}" "${claude_mode}" "${auto_fix_delta}" "${tamper_mode}" "${tamper_flags_json}" <<'STAMP' || true
+import json, os, socket, subprocess, sys, time, urllib.request
+sha, ref, codex_v, second_v, second_mode, auto_fd, t_mode, t_flags_raw = sys.argv[1:9]
+try:
+    top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+except Exception:
+    sys.exit(0)
+if top.startswith("/tmp/") and not os.environ.get("ADW_HUBD_URL") and os.environ.get("ADW_VERIFY_STAMP") != "force":
+    sys.exit(0)
+repo = os.path.basename(top)
+branch = ref.removeprefix("refs/heads/")
+try:
+    t_flags = json.loads(t_flags_raw) if t_flags_raw else []
+except Exception:
+    t_flags = []
+payload = {
+    "repo": repo,
+    "branch": branch,
+    "sha": sha,
+    "ci_status": "green",
+    "evidence_present": os.path.isfile(os.path.join(top, ".adw", "evidence.md")),
+    "codex_verdict": codex_v,
+    "second_verdict": second_v,
+    "second_mode": second_mode,
+    "auto_fix_delta": auto_fd == "1",
+    "tamper_mode": t_mode,
+    "tamper_flags": t_flags,
+    "host": socket.gethostname(),
+    "ts": time.time(),
+}
+url = os.environ.get("ADW_HUBD_URL", "http://127.0.0.1:4519").rstrip("/") + "/api/verify/stamp"
+req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=1.5) as resp:
+        resp.read()
+except Exception:
+    fb = os.environ.get("ADW_STAMPS_JSONL") or os.path.expanduser("${ADW_HOME:-$HOME/.claude/adw}/verification-stamps.jsonl")
+    try:
+        os.makedirs(os.path.dirname(fb), exist_ok=True)
+        with open(fb, "a") as fh:
+            fh.write(json.dumps(payload) + "\n")
+    except Exception:
+        pass
+STAMP
+  fi
 done
 
 [ -n "$msg" ] && printf '\033[32mpre-push: %s\033[0m\n' "$msg" >&2

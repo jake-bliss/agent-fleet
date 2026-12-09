@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Epic Plan — __SLUG__</title>
+<style>
+  :root {
+    --bg: #0f1419; --card: #161d26; --border: #283546; --text: #e6edf3; --muted: #93a4b8;
+    --sky: #56B4E9; --orange: #E69F00; --purple: #CC79A7; --blue: #0072B2; --teal: #009E73;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header {
+    position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    padding: 12px 20px; background: rgba(15,20,25,.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border);
+  }
+  header h1 { margin: 0; font-size: 18px; font-weight: 650; color: var(--sky); }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; border: 1px solid var(--border); }
+  .badge.planning { background: rgba(230,159,0,.16); color: var(--orange); border-color: var(--orange); }
+  .badge.ready    { background: rgba(86,180,233,.16); color: var(--sky); border-color: var(--sky); }
+  .badge.live     { background: rgba(204,121,167,.16); color: var(--purple); border-color: var(--purple); }
+  .spacer { flex: 1; }
+  .btn {
+    background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 12px; font-size: 13px; cursor: pointer; text-decoration: none;
+  }
+  .btn:hover { border-color: var(--sky); color: var(--sky); }
+  .tabs { display: flex; gap: 8px; padding: 12px 20px 0; max-width: 1200px; margin: 0 auto; }
+  .tab { background: transparent; color: var(--muted); border: 1px solid var(--border); border-bottom: none; border-radius: 8px 8px 0 0; padding: 8px 16px; cursor: pointer; font-weight: 600; }
+  .tab.active { background: var(--card); color: var(--sky); border-color: var(--sky); }
+  main { max-width: 1200px; margin: 0 auto 48px; padding: 0 20px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 0 12px 12px 12px; padding: 24px 28px; }
+  .hidden { display: none; }
+  h2 { color: var(--sky); border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-top: 28px; }
+  h3 { color: var(--orange); margin-top: 20px; }
+  a { color: var(--sky); }
+  code { background: #1e2836; padding: 2px 6px; border-radius: 5px; font-size: 90%; color: #f0f6fc; }
+  pre { background: #0b0f14; border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+  th { background: #1c2633; color: var(--sky); }
+  blockquote { border-left: 3px solid var(--purple); margin: 12px 0; padding: 4px 14px; color: var(--muted); background: rgba(204,121,167,.06); }
+  .diagram-card {
+    background: #0b0f14; border: 1px solid var(--sky); border-radius: 10px; padding: 16px; margin: 18px 0; overflow-x: auto;
+  }
+  .diagram-label { font-size: 12px; font-weight: 600; color: var(--orange); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 10px; }
+  .meta-bar { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); margin-bottom: 16px; }
+  .meta-pill { background: #1c2633; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); }
+  .meta-pill strong { color: var(--text); }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+</head>
+<body>
+<header>
+  <a class="btn" href="/">← Board</a>
+  <h1 id="epicTitle">__SLUG__</h1>
+  <span id="stageBadge" class="badge planning">loading</span>
+  <span id="metaInfo" style="color:var(--muted);font-size:13px"></span>
+  <span class="spacer"></span>
+  <button class="btn" onclick="loadPlan()">↻ Refresh</button>
+</header>
+<div class="tabs">
+  <button class="tab active" id="tabPlan" onclick="showTab('plan')">Visual Plan &amp; Diagrams</button>
+  <button class="tab" id="tabDecisions" onclick="showTab('decisions')">Human Alignment &amp; Decisions</button>
+</div>
+<main>
+  <section id="panelPlan" class="panel">
+    <div id="metaBar" class="meta-bar"></div>
+    <div id="planContent">Loading plan…</div>
+  </section>
+  <section id="panelDecisions" class="panel hidden">
+    <div id="decisionsContent">Loading decisions…</div>
+  </section>
+</main>
+<script>
+const SLUG = __SLUG_JSON__;
+if (window.mermaid) {
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: "strict",
+    theme: "base",
+    themeVariables: {
+      darkMode: true,
+      background: "#0b0f14",
+      primaryColor: "#16293d",
+      primaryTextColor: "#e6edf3",
+      primaryBorderColor: "#56B4E9",
+      secondaryColor: "#2b2112",
+      secondaryTextColor: "#e6edf3",
+      secondaryBorderColor: "#E69F00",
+      tertiaryColor: "#2b1926",
+      tertiaryTextColor: "#e6edf3",
+      tertiaryBorderColor: "#CC79A7",
+      lineColor: "#56B4E9",
+      textColor: "#e6edf3",
+      actorBkg: "#16293d",
+      actorBorder: "#56B4E9",
+      actorTextColor: "#e6edf3",
+      signalColor: "#E69F00",
+      signalTextColor: "#e6edf3",
+      noteBkgColor: "#2b1926",
+      noteBorderColor: "#CC79A7",
+      noteTextColor: "#e6edf3"
+    }
+  });
+}
+
+function showTab(which) {
+  document.getElementById("panelPlan").classList.toggle("hidden", which !== "plan");
+  document.getElementById("panelDecisions").classList.toggle("hidden", which !== "decisions");
+  document.getElementById("tabPlan").classList.toggle("active", which === "plan");
+  document.getElementById("tabDecisions").classList.toggle("active", which === "decisions");
+}
+
+async function renderMarkdownWithMermaid(el, mdText) {
+  if (!mdText) { el.innerHTML = "<p style='color:var(--muted)'>No content yet.</p>"; return; }
+  if (!window.marked) { el.innerHTML = "<pre></pre>"; el.firstChild.textContent = mdText; return; }
+  el.innerHTML = marked.parse(mdText);
+  const blocks = Array.from(el.querySelectorAll("pre > code.language-mermaid"));
+  for (let i = 0; i < blocks.length; i++) {
+    const codeEl = blocks[i];
+    const src = codeEl.textContent || "";
+    const pre = codeEl.parentElement;
+    const card = document.createElement("div");
+    card.className = "diagram-card";
+    const lbl = document.createElement("div");
+    lbl.className = "diagram-label";
+    lbl.textContent = `Diagram ${i + 1}`;
+    const target = document.createElement("div");
+    card.appendChild(lbl);
+    card.appendChild(target);
+    pre.replaceWith(card);
+    if (window.mermaid) {
+      try {
+        const { svg } = await mermaid.render(`mmd-${Date.now()}-${i}`, src);
+        target.innerHTML = svg;
+      } catch (err) {
+        target.innerHTML = `<pre style="color:var(--orange)">Mermaid render error: ${String(err)}\n\n${src}</pre>`;
+      }
+    } else {
+      target.innerHTML = `<pre></pre>`;
+      target.firstChild.textContent = src;
+    }
+  }
+}
+
+async function loadPlan() {
+  const res = await fetch(`/api/plan?epic=${encodeURIComponent(SLUG)}`, { cache: "no-store" });
+  if (!res.ok) {
+    document.getElementById("planContent").textContent = `Error loading plan (${res.status})`;
+    return;
+  }
+  const d = await res.json();
+  const b = document.getElementById("stageBadge");
+  b.textContent = d.stage || "live";
+  b.className = `badge ${d.stage || "live"}`;
+  document.getElementById("metaInfo").textContent = d.repo ? `repo: ${d.repo}` : "";
+  const pills = [];
+  pills.push(`<span class="meta-pill">Diagrams: <strong>${d.mermaid_count}</strong></span>`);
+  pills.push(`<span class="meta-pill">Human Sign-Off: <strong>${d.has_signoff ? "Recorded" : "Pending"}</strong></span>`);
+  if (d.forecast_segments) pills.push(`<span class="meta-pill">Forecast: <strong>${d.forecast_segments} slices / ~${d.forecast_lines} lines</strong></span>`);
+  document.getElementById("metaBar").innerHTML = pills.join("");
+  await renderMarkdownWithMermaid(document.getElementById("planContent"), d.plan_md);
+  await renderMarkdownWithMermaid(document.getElementById("decisionsContent"), d.decisions_md);
+}
+loadPlan();
+</script>
+</body>
+</html>
