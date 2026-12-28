@@ -1141,7 +1141,202 @@ TOOLS: list[dict] = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
+    {
+        "name": "list_drafts",
+        "description": "List queued Slack and Gmail reply drafts staged in Executor awaiting operator review/send.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "default": "all", "description": "Configured source name or 'all'."},
+                "query": {"type": "string", "default": "", "description": "Optional substring filter."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "send_draft",
+        "description": "Send a queued Slack or Gmail draft from Executor. Always call first with confirmed=false to inspect recipient and text, then confirmed=true only after explicit operator confirmation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Source name from list_drafts"},
+                "draft_id": {"type": "string", "description": "draft_id from list_drafts"},
+                "confirmed": {"type": "boolean", "default": False},
+            },
+            "required": ["source", "draft_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    },
+    {
+        "name": "delete_draft",
+        "description": "Discard a queued Slack draft from Executor. Call with confirmed=false first, then confirmed=true after operator confirms.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Slack source name from list_drafts"},
+                "draft_id": {"type": "string"},
+                "confirmed": {"type": "boolean", "default": False},
+            },
+            "required": ["source", "draft_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
 ]
+
+
+DRAFT_SLACK_SOURCES = tuple(
+    x.strip() for x in os.environ.get("ADW_EXECUTOR_SLACK_SOURCES", "slack-primary").split(",") if x.strip()
+)
+DRAFT_GMAIL_SOURCE = os.environ.get("ADW_EXECUTOR_GMAIL_SOURCE", "gmail-primary").strip()
+DRAFT_ALL_SOURCES = (*DRAFT_SLACK_SOURCES, *((DRAFT_GMAIL_SOURCE,) if DRAFT_GMAIL_SOURCE else ()))
+
+
+def _exec_call(tool_path: str, payload: dict, *, accept_pause: bool = False, timeout: int = 30) -> dict:
+    proc = subprocess.run(
+        ["executor", "call", tool_path, "--input", json.dumps(payload)],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return {"ok": False, "error": (proc.stderr or f"executor exit {proc.returncode}").strip()[:300]}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {"ok": False, "error": f"non-json executor output: {raw[:200]}"}
+    if accept_pause and data.get("status") == "paused":
+        req = data.get("request") or {}
+        req_id = req.get("requestId") or req.get("id") or data.get("requestId")
+        if not req_id:
+            return {"ok": False, "error": "executor paused without requestId", "raw": data}
+        rproc = subprocess.run(
+            ["executor", "resume", str(req_id), "--action", "accept"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        rraw = (rproc.stdout or "").strip()
+        try:
+            data = json.loads(rraw) if rraw else {"ok": False, "error": (rproc.stderr or f"resume exit {rproc.returncode}").strip()}
+        except ValueError:
+            return {"ok": False, "error": f"non-json resume output: {rraw[:200]}"}
+    if data.get("status") == "completed":
+        ev = (data.get("execution") or {}).get("value") or {}
+        if ev.get("ok"):
+            return {"ok": True, "value": ev.get("value")}
+        return {"ok": False, "error": str(ev.get("error") or data)[:300]}
+    return {"ok": False, "status": data.get("status"), "error": str(data.get("error") or data)[:300]}
+
+
+def _fetch_drafts(source: str = "all") -> tuple[list[dict], list[str]]:
+    sources = list(DRAFT_ALL_SOURCES) if source in ("", "all") else [source]
+    drafts, errors = [], []
+    for src in sources:
+        if src not in DRAFT_ALL_SOURCES:
+            errors.append(f"unknown source {src!r}")
+            continue
+        if DRAFT_GMAIL_SOURCE and src == DRAFT_GMAIL_SOURCE:
+            res = _exec_call(f'tools["{src}"].drafts.list', {"maxResults": 20})
+            if not res.get("ok"):
+                errors.append(f"{src}: {res.get('error')}")
+                continue
+            for d in (res.get("value") or {}).get("drafts") or []:
+                drafts.append({
+                    "source": src,
+                    "draft_id": d.get("draftId"),
+                    "target": f"To: {d.get('to') or '?'}" + (f" (cc: {d.get('cc')})" if d.get("cc") else ""),
+                    "subject": d.get("subject") or "",
+                    "summary": d.get("subject") or "",
+                    "text": (d.get("snippet") or "")[:1200],
+                    "date": d.get("date") or "",
+                })
+        else:
+            res = _exec_call(f'tools["{src}"].drafts.list', {})
+            if not res.get("ok"):
+                errors.append(f"{src}: {res.get('error')}")
+                continue
+            for d in (res.get("value") or {}).get("drafts") or []:
+                ch_name = d.get("channelName") or d.get("channel") or "?"
+                drafts.append({
+                    "source": src,
+                    "draft_id": d.get("draftId"),
+                    "target": f"{ch_name} ({d.get('channel') or '?'})",
+                    "thread_ts": d.get("threadTs") or "",
+                    "summary": d.get("summary") or "",
+                    "text": (d.get("text") or "")[:1200],
+                    "updated_at": d.get("updatedAt"),
+                })
+    return drafts, errors
+
+
+def tool_list_drafts(source: str = "all", query: str = "") -> dict:
+    drafts, errors = _fetch_drafts(source or "all")
+    q = (query or "").strip().lower()
+    if q:
+        drafts = [
+            d for d in drafts
+            if q in " ".join(str(d.get(k) or "") for k in ("source", "draft_id", "target", "subject", "summary", "text")).lower()
+        ]
+    out = {"count": len(drafts), "drafts": drafts}
+    if errors:
+        out["errors"] = errors
+    return out
+
+
+def tool_send_draft(source: str, draft_id: str, confirmed: bool = False) -> dict:
+    src = (source or "").strip()
+    did = (draft_id or "").strip()
+    if src not in DRAFT_ALL_SOURCES:
+        return {"error": f"Unknown source {src!r}. Use one of: {', '.join(DRAFT_ALL_SOURCES)}"}
+    if not did:
+        return {"error": "draft_id is required"}
+    drafts, errors = _fetch_drafts(src)
+    match = next((d for d in drafts if d.get("draft_id") == did), None)
+    if not match:
+        return {"error": f"Draft {did!r} not found in {src}", "errors": errors}
+    if not confirmed:
+        return {
+            "status": "needs_confirmation",
+            "source": src,
+            "draft_id": did,
+            "target": match.get("target"),
+            "subject": match.get("subject", ""),
+            "text": match.get("text"),
+            "instruction": "Read the recipient and draft text aloud to the operator and call send_draft again with confirmed=true ONLY after explicit confirmation.",
+        }
+    if DRAFT_GMAIL_SOURCE and src == DRAFT_GMAIL_SOURCE:
+        res = _exec_call(f'tools["{src}"].drafts.send', {"draftId": did}, accept_pause=True)
+    else:
+        res = _exec_call(f'tools["{src}"].messages.post', {"draftId": did}, accept_pause=True)
+    if not res.get("ok"):
+        return {"status": "error", "source": src, "draft_id": did, "error": res.get("error")}
+    return {"status": "sent", "source": src, "draft_id": did, "target": match.get("target"), "result": res.get("value")}
+
+
+def tool_delete_draft(source: str, draft_id: str, confirmed: bool = False) -> dict:
+    src = (source or "").strip()
+    did = (draft_id or "").strip()
+    if src not in DRAFT_SLACK_SOURCES:
+        return {"error": f"delete_draft supports Slack sources only: {', '.join(DRAFT_SLACK_SOURCES)}"}
+    if not did:
+        return {"error": "draft_id is required"}
+    drafts, _ = _fetch_drafts(src)
+    match = next((d for d in drafts if d.get("draft_id") == did), None)
+    if not match:
+        return {"error": f"Draft {did!r} not found in {src}"}
+    if not confirmed:
+        return {
+            "status": "needs_confirmation",
+            "source": src,
+            "draft_id": did,
+            "target": match.get("target"),
+            "text": match.get("text"),
+            "instruction": "Confirm with the operator before calling delete_draft with confirmed=true.",
+        }
+    res = _exec_call(f'tools["{src}"].drafts.delete', {"draftId": did}, accept_pause=True)
+    if not res.get("ok"):
+        return {"status": "error", "source": src, "draft_id": did, "error": res.get("error")}
+    return {"status": "deleted", "source": src, "draft_id": did}
 
 
 def call_tool(name: str, arguments: dict) -> dict:
@@ -1182,4 +1377,10 @@ def call_tool(name: str, arguments: dict) -> dict:
             args.get("note", ""),
             bool(args.get("confirmed", False)),
         )
+    if name == "list_drafts":
+        return tool_list_drafts(args.get("source", "all"), args.get("query", ""))
+    if name == "send_draft":
+        return tool_send_draft(args.get("source", ""), args.get("draft_id", ""), bool(args.get("confirmed", False)))
+    if name == "delete_draft":
+        return tool_delete_draft(args.get("source", ""), args.get("draft_id", ""), bool(args.get("confirmed", False)))
     raise KeyError(f"Unknown tool: {name}")

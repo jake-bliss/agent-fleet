@@ -96,3 +96,16 @@ Never:
 - Past a red preflight. Fix the failure.
 - Past a `tooling` result. Fix the environment and re-run; the code was not verified.
 - With a missing or failing review. Get the review.
+
+
+## Gate & Convergence Environment Switches
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ADW_TAMPER_GATE` | `observe` | `observe` logs edits to rubocop/baseline/allowlist/rubric files and newly skipped tests into `verification_stamps` without blocking; `enforce` refuses skip/auto-fix-delta unless `.adw/evidence.md` contains `TAMPER_JUSTIFICATION:`; `off` disables |
+| `ADW_AUTO_FIX_DELTA` | `on` | Auto-allows clean `<=50`-line non-risky fix commits after a prior Codex pass without requiring manual `review-receipt codex skip` |
+| `ADW_STRIKE_CAP` | `on` | On 3 consecutive review `fail`s on one branch, `review-receipt` persists `strike_halt: 3` and exits `4` (clear with `review-receipt --reset-streak "<decision>"`) |
+| `ADW_DUP_REVIEW_GUARD` | `on` | Blocks stacking a duplicate `claude` pass after `neon` already passed on the branch lineage (and vice versa) |
+| `ADW_RELIABILITY_CHECKLIST` | `on` | Injects up to 8 diff-matched hub-pinned rules from `$ADW_HOME/review/reliability-checklist.yml` into `codex-review` and `neon-review` |
+| `ADW_OXFMT_CHECK` | `on` | Runs changed-file `oxfmt --check` in `bin/ci-frontend-fast.mjs` when `.oxfmtrc.json` exists |
+| `ADW_VERIFY_STAMP` | `on` | Non-blocking POST of push verification metadata to `adw-hubd` (`/api/verify/stamp`, fallback `$ADW_HOME/verification-stamps.jsonl`) |

@@ -11,7 +11,7 @@ PRICE = {
     "carbon": (0, 0, 0, 0),
 }
 CURSOR_FILE = Path.home() / ".local/state/adw-telemetry-cursors.json"
-# Note: ~/.claude/projects is NFS-shared across hub/workers, so local scan already captures all 3 hosts; set ADW_TELEMETRY_REMOTES only for non-NFS boxes.
+# Note: ~/.claude/projects is NFS-shared across hub/dell/tower, so local scan already captures all 3 hosts; set ADW_TELEMETRY_REMOTES only for non-NFS boxes.
 REMOTE_HOSTS = tuple(h.strip() for h in os.environ.get("ADW_TELEMETRY_REMOTES", "").split(",") if h.strip())
 
 
@@ -70,8 +70,8 @@ def _scan_claude_dir(pdir: Path, cutoff: float, max_files: int) -> list[tuple[fl
     return files[:max_files]
 
 
-def collect_new_turns(projects_dir: Path | None = None, cursor_path: Path | None = None,
-                      since_hours: float = 168.0, max_files: int = 500) -> tuple[list[dict], dict]:
+def collect_new_turns_and_skills(projects_dir: Path | None = None, cursor_path: Path | None = None,
+                      since_hours: float = 168.0, max_files: int = 500) -> tuple[list[dict], list[dict], dict]:
     pdir = projects_dir or (Path.home() / ".claude/projects")
     cpath = cursor_path or CURSOR_FILE
     try:
@@ -83,7 +83,10 @@ def collect_new_turns(projects_dir: Path | None = None, cursor_path: Path | None
     host = socket.gethostname()
     files = _scan_claude_dir(pdir, cutoff, max_files)
 
+    from hubd import skills_obs
     rows = []
+    skill_rows = []
+    sig_cache: dict[str, tuple[str, int]] = {}
     new_cursors = dict(cursors)
     for _, size, p in files:
         key = str(p)
@@ -108,6 +111,10 @@ def collect_new_turns(projects_dir: Path | None = None, cursor_path: Path | None
                 continue
             if r.get("type") != "assistant":
                 continue
+            ev_ts = parse_ts(r.get("timestamp") or "")
+            sl = skills_obs.extract_skill_loads_from_record(r, sid, ev_ts, sig_cache=sig_cache)
+            if sl:
+                skill_rows.extend(sl)
             m = r.get("message") or {}
             mid = m.get("id")
             model = m.get("model") or ""
@@ -127,16 +134,71 @@ def collect_new_turns(projects_dir: Path | None = None, cursor_path: Path | None
                 "ts": parse_ts(r.get("timestamp") or ""),
             })
         new_cursors[key] = new_off
+    return rows, skills_obs.aggregate_skill_loads(skill_rows), new_cursors
+
+
+
+def collect_new_turns(projects_dir: Path | None = None, cursor_path: Path | None = None,
+                      since_hours: float = 168.0, max_files: int = 500) -> tuple[list[dict], dict]:
+    rows, _, new_cursors = collect_new_turns_and_skills(
+        projects_dir=projects_dir, cursor_path=cursor_path, since_hours=since_hours, max_files=max_files
+    )
     return rows, new_cursors
 
+
+def backfill_skill_loads(hub_url: str | None = None, projects_dir: Path | None = None,
+                         since_hours: float = 168.0, max_files: int = 500) -> dict:
+    from hubd import skills_obs
+    pdir = projects_dir or (Path.home() / ".claude/projects")
+    cutoff = time.time() - since_hours * 3600.0
+    files = _scan_claude_dir(pdir, cutoff, max_files)
+    sig_cache: dict[str, tuple[str, int]] = {}
+    skill_rows: list[dict] = []
+    for _, _, p in files:
+        sid = p.stem
+        try:
+            with open(p, "r", errors="ignore") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("type") != "assistant":
+                        continue
+                    ev_ts = parse_ts(r.get("timestamp") or "")
+                    sl = skills_obs.extract_skill_loads_from_record(r, sid, ev_ts, sig_cache=sig_cache)
+                    if sl:
+                        skill_rows.extend(sl)
+        except OSError:
+            continue
+    agg = skills_obs.aggregate_skill_loads(skill_rows)
+    base = (hub_url or os.environ.get("ADW_HUBD_URL") or "http://127.0.0.1:4519").rstrip("/")
+    ins = _post_skill_batches(base + "/api/telemetry/skill-loads", agg)
+    return {"files_scanned": len(files), "skill_loads_found": len(agg), "upserted": ins}
+
+
+def _post_skill_batches(url: str, rows: list[dict]) -> int:
+    inserted = 0
+    for i in range(0, len(rows), 500):
+        batch = rows[i : i + 500]
+        req = urllib.request.Request(
+            url, data=json.dumps({"skill_loads": batch}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode())
+            inserted += int(res.get("upserted") or 0)
+    return inserted
 
 def collect_agy_turns(cursors: dict, adw_dir: Path | None = None) -> tuple[list[dict], dict]:
     """Collect structured Antigravity (Hydrogen shadow, agy Sonnet overflow/worker, neon-review) records."""
     base = adw_dir or (Path.home() / ".claude/adw")
     host = socket.gethostname()
     sources = [
-        (base / "shadow-ab.jsonl", "shadow", "agy-gemini-4-hydrogen-medium"),
-        (base / "sonnet-overflow.jsonl", "agy-overflow", "agy-claude-sonnet-5-5-medium"),
+        (base / "pilot-r293/shadow-ab.jsonl", "shadow", "agy-gemini-4-hydrogen-medium"),
+        (base / "pilot-r293/sonnet-overflow.jsonl", "agy-overflow", "agy-claude-sonnet-5-5-medium"),
         (base / "agy-worker-runs.jsonl", "agy-worker", "agy-claude-sonnet-5-5-medium"),
         (base / "neon-review.log.jsonl", "review", "agy-gemini-4-neon"),
     ]
@@ -340,11 +402,62 @@ def _post_batches(url: str, rows: list[dict]) -> int:
     return inserted
 
 
+
+STAMPS_FALLBACK_FILE = Path(os.environ.get("ADW_HOME") or Path.home() / ".claude/adw") / "verification-stamps.jsonl"
+
+
+def drain_verification_stamps(hub_url: str | None = None, stamps_path: Path | None = None) -> int:
+    """Drain fallback verification stamps written on non-hub hosts into adw-hubd."""
+    spath = stamps_path or STAMPS_FALLBACK_FILE
+    if not spath.is_file():
+        return 0
+    try:
+        lines = [ln for ln in spath.read_text().splitlines() if ln.strip()]
+    except OSError:
+        return 0
+    if not lines:
+        return 0
+    base_url = (hub_url or os.environ.get("ADW_HUBD_URL") or "http://127.0.0.1:4519").rstrip("/")
+    url = base_url + "/api/verify/stamp"
+    remaining: list[str] = []
+    drained = 0
+    for ln in lines:
+        try:
+            payload = json.loads(ln)
+            if not isinstance(payload, dict):
+                continue
+        except ValueError:
+            continue
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+            drained += 1
+        except Exception:
+            remaining.append(ln)
+    try:
+        if remaining:
+            tmp = spath.with_suffix(".jsonl.tmp")
+            tmp.write_text("\n".join(remaining) + "\n")
+            os.replace(tmp, spath)
+        else:
+            spath.write_text("")
+    except OSError:
+        pass
+    return drained
+
+
 def ship(hub_url: str | None = None, projects_dir: Path | None = None, cursor_path: Path | None = None,
          since_hours: float = 168.0, include_remotes: bool | None = None) -> dict:
-    url = (hub_url or os.environ.get("ADW_HUBD_URL") or "http://127.0.0.1:4519").rstrip("/") + "/api/telemetry/turns"
+    base_url = (hub_url or os.environ.get("ADW_HUBD_URL") or "http://127.0.0.1:4519").rstrip("/")
+    url = base_url + "/api/telemetry/turns"
     cpath = cursor_path or CURSOR_FILE
-    rows, new_cursors = collect_new_turns(projects_dir=projects_dir, cursor_path=cpath, since_hours=since_hours)
+    rows, skill_rows, new_cursors = collect_new_turns_and_skills(projects_dir=projects_dir, cursor_path=cpath, since_hours=since_hours)
 
     # When running live (no custom projects_dir override), also ship local AGY telemetry + remote fleet hosts
     do_extra = (projects_dir is None) if include_remotes is None else include_remotes
@@ -360,6 +473,8 @@ def ship(hub_url: str | None = None, projects_dir: Path | None = None, cursor_pa
             rows.extend(r_rows)
 
     inserted = _post_batches(url, rows)
+    skill_upserted = _post_skill_batches(base_url + "/api/telemetry/skill-loads", skill_rows) if skill_rows else 0
+    stamps_drained = drain_verification_stamps(base_url) if do_extra else 0
     cpath.parent.mkdir(parents=True, exist_ok=True)
     tmp = cpath.with_suffix(".tmp")
     tmp.write_text(json.dumps(new_cursors))
@@ -367,6 +482,8 @@ def ship(hub_url: str | None = None, projects_dir: Path | None = None, cursor_pa
     return {
         "scanned_turns": len(rows),
         "inserted": inserted,
+        "skill_loads_upserted": skill_upserted,
+        "stamps_drained": stamps_drained,
         "agy_turns": agy_count,
         "remote_turns": remote_counts,
         "files_tracked": len(new_cursors),

@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Deterministic autonomous work feeder for the ADW fleet (zero LLM cost when idle).
+
+Runs every 15 minutes via systemd user timer (`adw-work-feeder.timer`):
+1. Finds active (non-COMPLETE, non-PAUSED) epics with unstarted ready segments, unblocked
+   pr-open segments, or dead building workers: directly wakes asleep (`status` in done/idle)
+   epic leads (45m cooldown) or flags missing leads to First Mate.
+2. Detects newly launched workers stuck at `turn == 0` with `first_message.sent == false`
+   and alerts their parent lead (or First Mate for orphans).
+3. Finds open non-draft PRs (`app`, `app-mobile`) that are CLEAN or APPROVED and
+   sitting idle >20m, plus safe read-only/unowned `new` reqs and unreported `done` reqs.
+4. Queries `place.py` for live box capacity and wakes First Mate (`first-mate-agy`) only
+   when actionable work is idle and cooldown allows. Never bypasses human/prod gates.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ADW = Path(os.environ.get("ADW_DIR") or Path.home() / ".claude/adw")
+CACHE = Path(os.environ.get("ADW_CACHE_DIR") or Path.home() / ".cache/adw")
+STATE_PATH = CACHE / "work-feeder-state.json"
+LOG_PATH = CACHE / "work-feeder.jsonl"
+
+_REPO_BOARD = Path(__file__).resolve().parent.parent / "board"
+for _p in (ADW, _REPO_BOARD):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+try:
+    import place  # noqa: E402
+except ImportError:
+    place = None  # type: ignore[assignment]
+import reqs  # noqa: E402
+
+LEAD_COOLDOWN_S = 45 * 60
+MATE_COOLDOWN_S = 30 * 60
+STUCK_COOLDOWN_S = 60 * 60
+STUCK_LAUNCH_MIN = 2
+PR_IDLE_MIN = 20
+PANE_RE = re.compile(r"\b[a-z][a-z0-9-]+/t[0-9a-z]+\b")
+BLOCKING_ASK_CLASSES = frozenset({"manual", "merge", "prod-write", "money", "auth", "customer-data", "scope", "irreversible"})
+MATE_NAMES = frozenset({"first-mate", "first-mate-agy", "second-mate"})
+REPOS = ("example-org/app", "example-org/app-mobile")
+PROD_FLIP_PR_RE = re.compile(r"\bprod(?:-us-|\s+flip|\s+own|\s+sends)\b|flip .* in prod", re.I)
+
+# Req titles that require explicit human/prod/external action — never auto-dispatch
+HUMAN_GATED_RE = re.compile(
+    r"prod console|commerce db|signing_secret|secret|post status|decide if|call with|"
+    r"resync orders|rerun .* against|on 12/\d+|external|prod flip|cutover",
+    re.I,
+)
+
+
+def _addr_key(addr: str | None) -> str:
+    if place is not None and hasattr(place, "addr_key"):
+        return place.addr_key(addr)
+    return (addr or "").strip()
+
+
+def now() -> float:
+    return time.time()
+
+
+def iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s: str | None) -> float | None:
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except Exception:
+        return {"leads": {}, "mate": {}}
+
+
+def save_state(st: dict) -> None:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=2))
+    os.replace(tmp, STATE_PATH)
+
+
+def append_log(entry: dict) -> None:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def live_terminals() -> list[dict]:
+    out = subprocess.check_output(["hc", "ls", "--json"], text=True, timeout=15)
+    return [t for t in (json.loads(out).get("terminals") or []) if t.get("state") == "live"]
+
+
+def get_terminal(addr: str) -> dict:
+    try:
+        out = subprocess.check_output(["hc", "get", addr, "--json"], text=True, timeout=10)
+        return json.loads(out) if out.strip() else {}
+    except Exception:
+        return {}
+
+
+def _is_blocking_ask(ad: dict) -> bool:
+    if ad.get("status") != "open":
+        return False
+    if ad.get("gated_reason"):
+        return True
+    return (ad.get("class") or "") in BLOCKING_ASK_CLASSES
+
+
+def _seg_held_by_asks(seg: dict, asks: list[dict]) -> bool:
+    if not asks:
+        return False
+    ask_ids = {str(a.get("id") or "") for a in asks if a.get("id")}
+    if str(seg.get("hold_merge") or "") in ask_ids:
+        return True
+    note = str(seg.get("note") or "")
+    if any(aid in note for aid in ask_ids):
+        return True
+    pr = seg.get("pr")
+    sid = str(seg.get("id") or "")
+    for a in asks:
+        blocks = str(a.get("blocks") or "")
+        if not blocks:
+            continue
+        if pr and f"#{pr}" in blocks:
+            return True
+        if len(sid) >= 3 and re.search(rf"\b{re.escape(sid)}\b", blocks):
+            return True
+    return False
+
+
+def _seg_pane_refs(seg: dict) -> list[str]:
+    refs: list[str] = []
+    for k in ("pane", "worker"):
+        v = (seg.get(k) or "").strip()
+        if v:
+            refs.append(v)
+    if not refs:
+        refs.extend(PANE_RE.findall(str(seg.get("note") or "")))
+    return refs
+
+
+def scan_epics(terms: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Returns (asleep_leads_to_poke, unstaffed_ready_epics)."""
+    epics_dir = ADW / "epics"
+    by_addr = {_addr_key(t.get("address") or ""): t for t in terms}
+    by_name = {(t.get("name") or ""): t for t in terms}
+    to_poke: list[dict] = []
+    unstaffed: list[dict] = []
+
+    blocking_asks: dict[str, list[dict]] = {}
+    asks_dir = ADW / "asks"
+    if asks_dir.is_dir():
+        for ap in asks_dir.glob("d-*.json"):
+            try:
+                ad = json.loads(ap.read_text())
+                if _is_blocking_ask(ad) and ad.get("epic"):
+                    blocking_asks.setdefault(str(ad["epic"]), []).append(ad)
+            except Exception:
+                pass
+
+    for gd in sorted(epics_dir.glob("*/graph.json")):
+        ed = gd.parent
+        if (ed / "COMPLETE.json").exists() or (ed / "PAUSED.json").exists():
+            continue
+        epic = ed.name
+        try:
+            g = json.loads(gd.read_text())
+        except Exception:
+            continue
+        segs = g.get("segments") or []
+        if isinstance(segs, dict):
+            segs = list(segs.values())
+        done_ids = {s.get("id") for s in segs if s.get("status") in ("merged", "done", "superseded", "skipped")}
+        building = sum(1 for s in segs if s.get("status") == "building")
+        dead_building: list[str] = []
+        for s in segs:
+            if s.get("status") != "building":
+                continue
+            refs = _seg_pane_refs(s)
+            if refs and not any(_addr_key(r) in by_addr for r in refs):
+                dead_building.append(f"{s.get('id')}({refs[-1]})")
+        live_building = max(0, building - len(dead_building))
+        epic_asks = blocking_asks.get(epic) or []
+        pr_open_segs = [s for s in segs if s.get("status") == "pr-open"]
+        pr_open = len(pr_open_segs)
+        unblocked_pr_open = sum(1 for s in pr_open_segs if not _seg_held_by_asks(s, epic_asks))
+        mp = int(g.get("max_parallel") or 1)
+        ready = []
+        for s in segs:
+            if s.get("status") in ("pending", "ready"):
+                deps = s.get("deps") or s.get("depends_on") or []
+                if all(d in done_ids for d in deps):
+                    ready.append(str(s.get("id")))
+        is_ready_handoff = (ed / "READY.json").exists() and not (ed / "lead.json").exists()
+        pr_open_unblocked = unblocked_pr_open > 0 and live_building == 0
+        has_ready_slot = bool(ready) and live_building < mp
+        if not is_ready_handoff and not pr_open_unblocked and not has_ready_slot and not dead_building:
+            continue
+
+        lead_pane = None
+        lp = ed / "lead.json"
+        if lp.exists():
+            try:
+                lead_pane = json.loads(lp.read_text()).get("pane")
+            except Exception:
+                pass
+        term = None
+        if lead_pane:
+            term = by_addr.get(_addr_key(lead_pane))
+        if not term:
+            term = by_name.get(epic)
+
+        info = {
+            "epic": epic,
+            "ready": ready[:6],
+            "ready_count": len(ready),
+            "building": live_building,
+            "dead_building": dead_building[:6],
+            "pr_open": pr_open,
+            "max_parallel": mp,
+            "pane": term.get("address") if term else None,
+            "pane_status": term.get("status") if term else None,
+        }
+        if term is None:
+            if is_ready_handoff and not ready:
+                info["ready"] = ["READY.json-handoff"]
+            unstaffed.append(info)
+        elif term.get("status") in ("done", "idle"):
+            if pr_open_unblocked and not ready and not dead_building:
+                info["ready"] = [f"{unblocked_pr_open}-pr-open-check"]
+            to_poke.append(info)
+    return to_poke, unstaffed
+
+
+def scan_stuck_launches(terms: list[dict], t_now: float, inspector=None) -> list[dict]:
+    """Find newly launched claude panes stuck at turn=0 with first_message.sent == false."""
+    inspect = inspector or get_terminal
+    stuck: list[dict] = []
+    for t in terms:
+        if t.get("agent") != "claude-code" or t.get("turn") != 0:
+            continue
+        if t.get("status") not in ("idle", "blocked"):
+            continue
+        name = (t.get("name") or "").strip()
+        if name in MATE_NAMES:
+            continue
+        addr = t.get("address") or ""
+        if not addr:
+            continue
+        info = inspect(addr) or {}
+        fm = info.get("first_message")
+        if not (isinstance(fm, dict) and fm.get("sent") is False):
+            continue
+        created_ms = info.get("created_ms")
+        age_m = round((t_now - created_ms / 1000.0) / 60.0, 1) if created_ms else None
+        if age_m is not None and age_m < STUCK_LAUNCH_MIN:
+            continue
+        stuck.append({
+            "pane": addr,
+            "name": name or addr,
+            "status": t.get("status"),
+            "age_m": age_m,
+            "parent": info.get("parent") or t.get("parent"),
+            "reason": (fm.get("reason") or "")[:120],
+        })
+    return stuck
+
+
+def scan_ready_prs(t_now: float) -> list[dict]:
+    """Non-draft PRs by your-user that are CLEAN or APPROVED and idle > PR_IDLE_MIN."""
+    ready = []
+    for repo in REPOS:
+        try:
+            out = subprocess.check_output(
+                [
+                    "gh", "pr", "list", "-R", repo, "--author", "your-user",
+                    "--state", "open", "--limit", "40",
+                    "--json", "number,title,isDraft,mergeStateStatus,reviewDecision,updatedAt",
+                ],
+                text=True, timeout=20,
+            )
+            prs = json.loads(out) if out.strip() else []
+        except Exception:
+            continue
+        for p in prs:
+            if p.get("isDraft"):
+                continue
+            ms = p.get("mergeStateStatus") or ""
+            rd = p.get("reviewDecision") or ""
+            upd = parse_iso(p.get("updatedAt"))
+            idle_m = round((t_now - upd) / 60, 1) if upd else 999
+            if idle_m < PR_IDLE_MIN:
+                continue
+            if PROD_FLIP_PR_RE.search(p.get("title") or ""):
+                continue
+            if ms == "CLEAN" or (rd == "APPROVED" and ms != "DIRTY"):
+                ready.append({
+                    "repo": repo.split("/")[-1],
+                    "number": p["number"],
+                    "state": f"{ms}/{rd or '-'}",
+                    "idle_m": idle_m,
+                    "title": (p.get("title") or "")[:72],
+                })
+    return ready[:12]
+
+
+def scan_reqs() -> tuple[list[dict], list[dict]]:
+    """Returns (done_unreported, safe_idle_new)."""
+    done_unrep = []
+    safe_new = []
+    for r in reqs.open_items():
+        st = r.get("status")
+        title = r.get("title") or ""
+        if st == "done":
+            done_unrep.append({"id": r["id"], "p": r.get("priority"), "title": title[:80]})
+        elif st == "new" and not r.get("owner"):
+            if not HUMAN_GATED_RE.search(title):
+                safe_new.append({"id": r["id"], "p": r.get("priority"), "title": title[:80]})
+    return done_unrep[:8], safe_new[:8]
+
+
+def capacity_summary() -> dict:
+    if place is None:
+        return {"recommended": None, "boxes": {}}
+    try:
+        ch = place.choose("session", cwd=str(Path.home() / "projects"), fresh=True, do_reserve=False, log=False)
+        boxes = {
+            r["box"]: {"avail_gb": r.get("mem_avail_gb"), "load": r.get("load1"), "score": r.get("score")}
+            for r in ch.get("table") or [] if r.get("ok")
+        }
+        return {"recommended": ch.get("box"), "boxes": boxes}
+    except Exception as e:
+        return {"recommended": None, "error": str(e)}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="Ignore cooldowns and working check")
+    args = ap.parse_args(argv)
+
+    if (ADW / "PAUSED.json").exists():
+        print("adw-work-feeder: fleet PAUSED.json present; skipping.")
+        return 0
+
+    t_now = now()
+    st = load_state()
+    terms = live_terminals()
+    fm = next((t for t in terms if t.get("name") == "first-mate-agy"), None)
+
+    to_poke, unstaffed = scan_epics(terms)
+    stuck_launches = scan_stuck_launches(terms, t_now)
+    ready_prs = scan_ready_prs(t_now)
+    done_reqs, safe_new = scan_reqs()
+    cap = capacity_summary()
+
+    actions: list[str] = []
+    by_addr = {_addr_key(t.get("address") or ""): t for t in terms}
+
+    # 1. Directly wake asleep epic leads with ready segments, unblocked PRs, or dead building workers
+    poked_epics = []
+    for ep in to_poke:
+        epic = ep["epic"]
+        dead_b = ep.get("dead_building") or []
+        sig = ",".join(ep["ready"] + [f"dead:{d}" for d in dead_b])
+        prev = (st.get("leads") or {}).get(epic) or {}
+        if not args.force and prev.get("sig") == sig and (t_now - (prev.get("at") or 0)) < LEAD_COOLDOWN_S:
+            continue
+        parts = []
+        if dead_b:
+            parts.append(f"dead building worker(s): {', '.join(dead_b)} (pane missing — check/resume or re-dispatch)")
+        if ep["ready"]:
+            parts.append(
+                f"{ep['ready_count']} unstarted ready segment(s) ({', '.join(ep['ready'])}) "
+                f"with {ep['building']}/{ep['max_parallel']} building ({ep['pr_open']} pr-open)"
+            )
+        msg = (
+            f"[adw-work-feeder] Autonomous check: {epic} has {'; '.join(parts)}. "
+            f"Please run `lead.sh reconcile {epic}` and act on dead workers / approved ready segments "
+            f"(respecting all prod/human gates and review tiers)."
+        )
+        if args.dry_run:
+            actions.append(f"DRY poke lead {epic} ({ep['pane']}): ready={ep['ready']} dead={dead_b}")
+        else:
+            subprocess.run(["hc", "send", ep["pane"], msg], check=False, timeout=15)
+            st.setdefault("leads", {})[epic] = {"at": t_now, "sig": sig}
+            actions.append(f"poked lead {epic} ({ep['pane']}): ready={ep['ready']} dead={dead_b}")
+        poked_epics.append(epic)
+
+    # 1b. Notify parent leads of stuck launches (first_message.sent == false); route orphans to First Mate
+    orphan_stuck = []
+    for sl in stuck_launches:
+        parent = sl.get("parent")
+        parent_term = by_addr.get(_addr_key(parent)) if parent else None
+        if parent_term and parent_term.get("name") not in MATE_NAMES:
+            prev_s = (st.get("stuck") or {}).get(sl["pane"]) or {}
+            if args.force or (t_now - (prev_s.get("at") or 0)) >= STUCK_COOLDOWN_S:
+                smsg = (
+                    f"[adw-work-feeder] Stuck launch: {sl['name']} ({sl['pane']}) has first_message.sent=false "
+                    f"at turn=0 ({sl['age_m']}m). Run `hc read {sl['pane']}` and re-send task or re-launch."
+                )
+                if args.dry_run:
+                    actions.append(f"DRY poke parent {parent} for stuck {sl['pane']}")
+                else:
+                    subprocess.run(["hc", "send", parent_term["address"], smsg], check=False, timeout=15)
+                    st.setdefault("stuck", {})[sl["pane"]] = {"at": t_now}
+                    actions.append(f"poked parent {parent_term['address']} for stuck {sl['pane']}")
+        else:
+            orphan_stuck.append(sl)
+
+    # 2. Build concise First Mate wake packet ONLY if actionable items remain
+    mate_lines = []
+    if unstaffed:
+        mate_lines.append(
+            "• Unstaffed epics with ready/dead segments (launch via `adw-launch lead <epic>` if still active): "
+            + "; ".join(
+                f"{e['epic']} (ready={','.join(e['ready'])}"
+                + (f", dead={','.join(e['dead_building'])}" if e.get("dead_building") else "")
+                + ")"
+                for e in unstaffed
+            )
+        )
+    if orphan_stuck:
+        mate_lines.append(
+            f"• {len(orphan_stuck)} stuck launch(es) with first_message.sent=false at turn=0 (check `hc read` & re-send task or re-launch): "
+            + ", ".join(f"{s['name']}({s['pane']}, {s['age_m']}m)" for s in orphan_stuck[:8])
+        )
+    if ready_prs:
+        mate_lines.append(
+            f"• {len(ready_prs)} open CLEAN/APPROVED PR(s) idle >{PR_IDLE_MIN}m (check merge/auto-merge/final-review): "
+            + ", ".join(f"{p['repo']}#{p['number']} [{p['state']}]" for p in ready_prs[:8])
+        )
+    if done_reqs:
+        mate_lines.append(
+            f"• {len(done_reqs)} DONE unreported req(s): " + ", ".join(f"{r['id']}({r['p']})" for r in done_reqs)
+        )
+    if safe_new:
+        mate_lines.append(
+            f"• {len(safe_new)} safe unowned NEW req(s) for parallel wave: "
+            + ", ".join(f"{r['id']}({r['p']})" for r in safe_new)
+        )
+
+    mate_sent = False
+    if mate_lines and fm:
+        fp = hashlib.sha1("\n".join(mate_lines).encode()).hexdigest()[:12]
+        prev_m = st.get("mate") or {}
+        cooldown_ok = args.force or prev_m.get("fp") != fp or (t_now - (prev_m.get("at") or 0)) >= MATE_COOLDOWN_S
+        busy = (fm.get("status") == "working") and (fm.get("agent") != "antigravity") and not args.force
+        if cooldown_ok and not busy:
+            rec_box = cap.get("recommended") or "worker-b"
+            bstr = ", ".join(
+                f"{b}: {v['avail_gb']}G free / load {v['load']}"
+                for b, v in sorted((cap.get("boxes") or {}).items())
+            )
+            packet = (
+                f"[adw-work-feeder] Autonomous throughput check ({bstr}; best box={rec_box}):\n"
+                + "\n".join(mate_lines)
+                + "\nUse `adw-launch coder --name <n> --cwd <wt> \"<brief>\"` for standalone fixes (auto-balances worker-b/worker-a via place.py) "
+                "and `adw-launch session` for read-only diagnoses. Never run prod writes/flips or external comments without explicit approval."
+            )
+            if args.dry_run:
+                actions.append(f"DRY wake first-mate-agy ({fm['address']}):\n{packet}")
+            else:
+                subprocess.run(["hc", "send", fm["address"], packet], check=False, timeout=15)
+                st["mate"] = {"at": t_now, "fp": fp}
+                actions.append(f"woke first-mate-agy ({fm['address']}) fp={fp}")
+                mate_sent = True
+        else:
+            reason = "busy" if busy else "cooldown"
+            actions.append(f"skipped first-mate-agy wake ({reason})")
+
+    if not args.dry_run:
+        save_state(st)
+        append_log({
+            "ts": iso_now(),
+            "poked_leads": poked_epics,
+            "unstaffed": [e["epic"] for e in unstaffed],
+            "stuck_launches": len(stuck_launches),
+            "ready_prs": len(ready_prs),
+            "done_reqs": len(done_reqs),
+            "safe_new": len(safe_new),
+            "mate_sent": mate_sent,
+            "recommended_box": cap.get("recommended"),
+        })
+
+    print(json.dumps({
+        "ts": iso_now(),
+        "dry_run": args.dry_run,
+        "recommended_box": cap.get("recommended"),
+        "boxes": cap.get("boxes"),
+        "to_poke_leads": [e["epic"] for e in to_poke],
+        "unstaffed": [e["epic"] for e in unstaffed],
+        "stuck_launches": stuck_launches,
+        "ready_prs": ready_prs,
+        "done_reqs": done_reqs,
+        "safe_new": safe_new,
+        "actions": actions,
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

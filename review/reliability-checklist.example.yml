@@ -1,0 +1,82 @@
+# Hub-pinned diff-triggered reliability checklist (copy to $ADW_HOME/review/reliability-checklist.yml).
+# Keep rules concise and incident-backed; at most 8 matched items are injected per review (<2 KB overhead).
+version: 1
+max_items: 8
+rules:
+  - id: REL-01
+    title: Destructive DDL expand-and-contract rollback safety
+    source_incident: "rollback-safety"
+    path_globs:
+      - "db/*migrate*/*.rb"
+      - "apps/*/db/*migrate*/*.rb"
+      - "migrations/**/*.sql"
+    diff_regex: '\b(drop_table|remove_column|rename_column|rename_table|change_column|remove_index|DROP TABLE|DROP COLUMN)\b'
+    check_question: "Is this destructive DDL separated by an N+1 release from all live readers/writers so an app rollback cannot crash?"
+
+  - id: REL-02
+    title: Auth login flow, return_to & privilege boundary checks
+    source_incident: "auth-regressions"
+    path_globs:
+      - "**/auth/**"
+      - "**/login/**"
+      - "**/identity/**"
+      - "**/sessions_controller.rb"
+    diff_regex: '(return_to|password_set|has_password|admin\?|/login|token|session)'
+    check_question: "Does sign-in preserve return_to redirects, avoid leaking account/password existence, and honor scoped/narrowed admin tokens?"
+
+  - id: REL-03
+    title: Production manifest secret & flag-flip prerequisites
+    source_incident: "prod-parity"
+    path_globs:
+      - "manifests/**/prod*/**"
+      - "deploy/**/prod*/**"
+    diff_regex: '(ExternalSecret|external-secret|FLAG|ENABLED|values\.yaml)'
+    check_question: "For production secret wiring or flag flips: do target secrets exist in the secret manager and are required data backfills complete?"
+
+  - id: REL-04
+    title: Webhook & async sync per-state idempotency keys
+    source_incident: "webhook-dedup"
+    path_globs:
+      - "**/webhooks/**"
+      - "**/sync_engine/**"
+      - "**/consumers/**"
+    diff_regex: '(dedup|idempoten|webhook|refund|cancel|dispatch)'
+    check_question: "Do dedup keys include event type/state transition so subsequent cancel/refund events for the same entity are never dropped?"
+
+  - id: REL-05
+    title: Multi-tenant scoping on database lookups
+    source_incident: "cross-tenant-isolation"
+    path_globs:
+      - "**/controllers/**/*.rb"
+      - "**/services/**/*.rb"
+      - "**/models/**/*.rb"
+    diff_regex: '\b(unscoped|find_by\(|find\(|tenant_id|company_id|account_id)\b'
+    check_question: "Is every newly added lookup/mutation strictly scoped to the authenticated tenant with no cross-tenant IDOR path?"
+
+  - id: REL-06
+    title: Collapsed retryable vs terminal vs unknown error classification
+    source_incident: "error-classification"
+    path_globs:
+      - "**/services/**"
+      - "**/jobs/**"
+      - "**/workers/**"
+    diff_regex: '(rescue|retry|backoff|StandardError|status_code|err != nil)'
+    check_question: "Does error handling distinguish retryable dependency failures from terminal rejections and unknown errors instead of collapsing them via bare rescue/nil?"
+
+  - id: REL-07
+    title: Over-disclosure, PII in logs & public auth oracles
+    source_incident: "pii-overdisclosure"
+    path_globs:
+      - "**/controllers/**"
+      - "**/serializers/**"
+      - "**/api/**"
+    diff_regex: '(logger\.|render json:|as_json|callback|email|phone|token|password)'
+    check_question: "Do external/public responses use an explicit allowlist, keep PII out of logs, and return uniform bodies so public auth endpoints cannot leak account existence?"
+
+  - id: REL-08
+    title: Feature-flag dark path & stage-vs-prod parity
+    source_incident: "flag-parity"
+    path_globs:
+      - "**/feature-flags/**"
+      - "**/feature_flags/**"
+    check_question: "Does the flag-off path preserve exact existing behavior with a passing test, and are stage-vs-prod defaults and backfill dependencies documented?"

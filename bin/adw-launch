@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Start a lead or session on the fleet box with the most spare capacity.
+Usage: adw-launch lead EPIC [--cwd DIR] [--on BOX] [--force-move] [--dry-run]
+       adw-launch session --name NAME --cwd DIR [--on BOX] [--dry-run] TASK
+       adw-launch coder --name NAME --cwd DIR [--on BOX] [--dry-run] TASK
+Idempotent by terminal name: a live terminal of that name on any box is reported, never relaunched.
+Fails closed: when hc ls errors, nothing is launched.
+Exit: 0 launched or already running, 1 refused or failed, 2 usage."""
+import argparse
+import os
+import shlex
+import sys
+import time
+from pathlib import Path
+
+ADW = Path(os.environ.get("ADW_DIR") or Path.home() / ".claude/adw")
+sys.path.insert(0, str(ADW))
+import place  # noqa: E402
+
+sleep = time.sleep
+
+
+def space_for_box(box):
+    cfg = ADW / "herdr-spaces.json"
+    if cfg.is_file():
+        try:
+            m = __import__("json").loads(cfg.read_text())
+            if isinstance(m, dict) and m.get(box):
+                return str(m[box])
+        except Exception:
+            pass
+    return None
+
+
+def live_terminals():
+    data, err = place.mux().hc_json("ls")
+    if data is None:
+        return None, err
+    return [t for t in data.get("terminals") or [] if t.get("state") == "live"], None
+
+
+def find(name):
+    terms, _ = live_terminals()
+    return next((t["address"] for t in terms or [] if t.get("name") == name), None)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="kind", required=True)
+    pl = sub.add_parser("lead")
+    pl.add_argument("epic")
+    pl.add_argument("--force-move", action="store_true")
+    ps = sub.add_parser("session")
+    ps.add_argument("--name", required=True)
+    ps.add_argument("task")
+    pc = sub.add_parser("coder")
+    pc.add_argument("--name", required=True)
+    pc.add_argument("task")
+    for p in (pl, ps, pc):
+        p.add_argument("--cwd", required=p in (ps, pc))
+        p.add_argument("--on")
+        p.add_argument("--space", help="herdr.space id to place the tab into (default: $ADW_HOME/herdr-spaces.json)")
+        p.add_argument("--headless", action="store_true", help="omit herdr.space label")
+        p.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    dry = a.dry_run
+    terms, err = live_terminals()
+    if terms is None:
+        print(f"adw-launch: hc ls failed, refusing to launch blind: {err}", file=sys.stderr)
+        return 1
+    if a.kind == "lead":
+        name, arg, force = a.epic, a.epic, a.force_move
+        lead, _, repo = place.epic_info(name)
+        cwd = a.cwd or repo or str(Path.home() / "projects")
+        if lead and lead.get("pane"):
+            if any(place.addr_key(t["address"]) == place.addr_key(lead["pane"]) for t in terms):
+                print(f"adw-launch: {name} is already live at {lead['pane']}; use adw-respawn to restart it", file=sys.stderr)
+                return 1
+    else:
+        name, arg, cwd, force = a.name, a.task, a.cwd, False
+    twin = next((t["address"] for t in terms if t.get("name") == name), None)
+    if twin:
+        print(f"{twin} (already running)")
+        return 0
+    try:
+        place_kind = "lead" if a.kind == "lead" else "session"
+        ch = place.choose(place_kind, epic=name if a.kind == "lead" else None, cwd=cwd, pin=a.on, force_move=force,
+                          do_reserve=not dry, log=not dry)
+    except place.PlaceError as e:
+        print(f"adw-launch: {e}", file=sys.stderr)
+        print(place.format_table(e.table), file=sys.stderr)
+        return 1
+    box = ch["box"]
+    argv_run = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--cwd", cwd, "--json"]
+    sp = None if a.headless else (a.space or space_for_box(box))
+    if sp:
+        argv_run += ["--label", f"herdr.space={sp}"]
+    if box != place.local_box():
+        argv_run += ["--on", box]
+    argv_run += [a.kind, arg]
+    if dry:
+        print(place.format_table(ch["table"]))
+        print(f"-> {box} ({ch['rule']})")
+        print("hc " + " ".join(shlex.quote(x) for x in argv_run))
+        return 0
+    out, err = place.mux().hc(*argv_run, timeout=60)
+    if out is not None:
+        addr = place.mux().run_address(out, None if box == place.local_box() else box)
+        print(addr or out.strip())
+        return 0
+    for i in range(2):
+        sleep(5)
+        existing = find(name)
+        if existing:
+            print(f"{existing} (started; hc run reported: {err})")
+            return 0
+    print(f"adw-launch: hc run failed and no terminal named {name} on {box}: {err}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

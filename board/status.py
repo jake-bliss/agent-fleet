@@ -27,7 +27,8 @@ KINDS = ("waiting", "progress", "done", "failed")
 READ_KINDS = KINDS + ("ended",)
 HUMAN = re.compile(r"\bhuman\b", re.I)
 ASK_ID = re.compile(r"\bd-[0-9a-f]{6}\b")
-LINE = re.compile(r"^(\S+) (\w+): (.*?)(?: until (\S+))?$")
+LINE = re.compile(r"^(\S+) (\w+): (.*)$")
+UNTIL_RE = re.compile(r"^(.*) until (\S+)$")
 
 
 def pane_ref(pane):
@@ -56,7 +57,7 @@ def load_asks():
 
 
 def is_mate(pane):
-    return any(x.get("name") == "first-mate" and x.get("pane_id") == pane for x in load_asks().list_agents() or [])
+    return any(x.get("name") in ("first-mate", "first-mate-agy") and x.get("pane_id") == pane for x in load_asks().list_agents() or [])
 
 
 def session_live(session):
@@ -99,9 +100,22 @@ def last_event(session, status_dir=None):
         lines = f.read().decode("utf-8", "replace").splitlines()
     for line in reversed(lines):
         m = LINE.match(line.strip())
-        if m and m.group(2) in READ_KINDS:
-            return {"at": parse_iso(m.group(1)), "kind": m.group(2), "text": m.group(3),
-                    "until": parse_iso(m.group(4)) if m.group(4) else None}
+        if not m or m.group(2) not in READ_KINDS:
+            continue
+        try:
+            at = parse_iso(m.group(1))
+        except ValueError:
+            continue
+        kind, text, until = m.group(2), m.group(3), None
+        if kind == "waiting":
+            um = UNTIL_RE.match(text)
+            if um:
+                try:
+                    until = parse_iso(um.group(2))
+                    text = um.group(1)
+                except ValueError:
+                    pass
+        return {"at": at, "kind": kind, "text": text, "until": until}
     return None
 
 

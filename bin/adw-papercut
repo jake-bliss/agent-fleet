@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""1-line CLI for logging and searching fleet tool/skill papercuts in adw-hubd SQLite."""
+import argparse, json, os, socket, sys, urllib.error, urllib.parse, urllib.request
+
+BASE = os.environ.get("ADW_HUBD_URL", "http://127.0.0.1:4519").rstrip("/")
+
+
+def call(method: str, path: str, body: dict | None = None):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(BASE + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+    except urllib.error.URLError:
+        if os.environ.get("ADW_PAPERCUT_NO_SSH") or socket.gethostname() == "hub":
+            raise
+        import subprocess
+        env_args = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "hub",
+                    "ADW_PAPERCUT_NO_SSH=1", "$HOME/.local/bin/adw-papercut", *sys.argv[1:]]
+        r = subprocess.run(env_args, capture_output=True, text=True, timeout=15)
+        if r.stdout:
+            print(r.stdout, end="")
+        if r.stderr:
+            print(r.stderr, end="", file=sys.stderr)
+        sys.exit(r.returncode)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="adw-papercut")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_log = sub.add_parser("log", help="File tool/skill friction in 1 line")
+    p_log.add_argument("tool_or_skill")
+    p_log.add_argument("symptom")
+    p_log.add_argument("--workaround", "-w", default="")
+    p_log.add_argument("--agent", default=os.environ.get("HC_TERMINAL_ID", ""))
+    p_log.add_argument("--host", default=socket.gethostname())
+
+    p_s = sub.add_parser("search", help="Check known workarounds before wasting turns")
+    p_s.add_argument("query", nargs="?", default="")
+    p_s.add_argument("--status", default="open")
+    p_s.add_argument("--limit", type=int, default=20)
+
+    p_sum = sub.add_parser("summary", help="Top recurring papercuts")
+    p_sum.add_argument("--days", type=float, default=30.0)
+
+    a = ap.parse_args()
+    if a.cmd == "log":
+        code, res = call("POST", "/api/papercuts", {
+            "tool_or_skill": a.tool_or_skill,
+            "symptom": a.symptom,
+            "workaround": a.workaround,
+            "agent": a.agent,
+            "host": a.host,
+        })
+    elif a.cmd == "search":
+        q = urllib.parse.urlencode({"q": a.query, "status": a.status, "limit": a.limit})
+        code, res = call("GET", f"/api/papercuts?{q}")
+    else:
+        code, res = call("GET", f"/api/papercuts?summary=1&days={a.days}")
+    print(json.dumps(res, indent=2) if isinstance(res, (dict, list)) else res)
+    return 0 if 200 <= code < 300 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

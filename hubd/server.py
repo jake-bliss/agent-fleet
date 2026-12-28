@@ -2,7 +2,7 @@
 import argparse, json, os, secrets, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
-from . import crypto, db, mate_brief, reaper, second_mate
+from . import crypto, db, kaizen, mate_brief, reaper, second_mate, skills_obs
 
 STARTED_AT = time.time()
 
@@ -56,7 +56,7 @@ def make_handler(state: HubState):
                 if u.path == "/health":
                     counts = {
                         t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                        for t in ("work_items", "segments", "review_receipts", "alert_fingerprints", "mate_memory", "pilot_metrics", "reaped_sessions", "turn_telemetry")
+                        for t in ("work_items", "segments", "review_receipts", "alert_fingerprints", "mate_memory", "pilot_metrics", "reaped_sessions", "turn_telemetry", "skill_loads", "papercuts", "verification_stamps", "finding_dispositions")
                     }
                     jm = c.execute("PRAGMA journal_mode").fetchone()[0]
                     return self.send_json(200, {"ok": True, "journal_mode": jm, "uptime_s": round(time.time() - STARTED_AT, 1), "counts": counts})
@@ -130,6 +130,36 @@ def make_handler(state: HubState):
                         "FROM pilot_metrics GROUP BY mode"
                     ).fetchall()
                     return self.send_json(200, {"by_mode": [dict(r) for r in rows]})
+
+                if u.path == "/api/skills/report":
+                    days = float(qs.get("days", ["7"])[0])
+                    return self.send_json(200, skills_obs.skill_report(c, days=days))
+
+                if u.path == "/api/skills/lint":
+                    check_hosts = qs.get("hosts", ["1"])[0] not in ("0", "false", "no")
+                    hosts = skills_obs.DEFAULT_LINT_HOSTS if check_hosts else None
+                    return self.send_json(200, skills_obs.skill_lint(hosts=hosts))
+
+                if u.path == "/api/verify/report":
+                    days = float(qs.get("days", ["7"])[0])
+                    return self.send_json(200, skills_obs.verify_report(c, days=days))
+
+                if u.path == "/api/kaizen/digest":
+                    days = float(qs.get("days", ["7"])[0])
+                    return self.send_json(200, kaizen.build_digest(c, days=days))
+
+                if u.path == "/api/mcp/audit":
+                    days = float(qs.get("days", ["7"])[0])
+                    return self.send_json(200, skills_obs.mcp_bloat_audit(days=days))
+
+                if u.path == "/api/papercuts":
+                    if qs.get("summary", ["0"])[0] in ("1", "true", "yes"):
+                        days = float(qs.get("days", ["30"])[0])
+                        return self.send_json(200, skills_obs.papercut_summary(c, days=days))
+                    q = qs.get("q", [""])[0]
+                    st = qs.get("status", ["open"])[0]
+                    lim = int(qs.get("limit", ["30"])[0])
+                    return self.send_json(200, {"papercuts": skills_obs.papercut_search(c, query=q, status=st, limit=lim)})
 
             return self.send_json(404, {"error": "not found"})
 
@@ -286,6 +316,37 @@ def make_handler(state: HubState):
                         )
                         ins += cur.rowcount
                     return self.send_json(200, {"received": len(turns), "inserted": ins})
+
+                if u.path == "/api/telemetry/skill-loads":
+                    items = body.get("skill_loads") or []
+                    up = skills_obs.record_skill_loads(c, items)
+                    return self.send_json(200, {"received": len(items), "upserted": up})
+
+                if u.path == "/api/verify/stamp":
+                    if not body.get("repo") or not body.get("sha"):
+                        return self.send_json(400, {"error": "repo and sha required"})
+                    return self.send_json(201, skills_obs.record_verification_stamp(c, body))
+
+                if u.path == "/api/verify/disposition":
+                    if not body.get("repo") or not body.get("reviewer") or not body.get("disposition"):
+                        return self.send_json(400, {"error": "repo, reviewer, disposition required"})
+                    try:
+                        return self.send_json(201, skills_obs.record_finding_disposition(c, body))
+                    except ValueError as e:
+                        return self.send_json(400, {"error": str(e)})
+
+                if u.path == "/api/papercuts":
+                    tool = (body.get("tool_or_skill") or "").strip()
+                    sym = (body.get("symptom") or "").strip()
+                    if not tool or not sym:
+                        return self.send_json(400, {"error": "tool_or_skill and symptom required"})
+                    res = skills_obs.papercut_log(
+                        c, tool, sym,
+                        workaround=body.get("workaround") or "",
+                        host=body.get("host") or "",
+                        agent=body.get("agent") or "",
+                    )
+                    return self.send_json(201, res)
 
                 if u.path == "/api/shadow-sync":
                     counts = second_mate.import_live_snapshot(c)

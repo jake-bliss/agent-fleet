@@ -30,6 +30,7 @@ PRIORITIES = ("P0", "P1", "P2", "P3")
 SLACK = os.environ.get("ADW_SLACK_URL", "https://slack.example.com/archives")
 SLACK_REF = re.compile(r"slack:(?P<ch>[A-Z0-9]+)/(?P<ts>\d+)\.(?P<frac>\d+)")
 STALE_HOURS = {"P0": 4, "P1": 24, "P2": 72, "P3": None}
+WAIT_STALE_HOURS = {"P0": 2, "P1": 6, "P2": 12, "P3": 24}
 OWNER_NEW_STALE_SEC = 15 * 60
 OWNER_DOING_STALE_SEC = 45 * 60
 ACTIVE_EPIC_SEG_STATES = ("building", "pr-open", "pr-ready")
@@ -101,8 +102,11 @@ def _epic_actively_moving(r):
 
 def stale(r, now=None):
     now = now or time.time()
-    if not is_open(r) or r["status"] == "waiting":
+    if not is_open(r):
         return False
+    if r["status"] == "waiting":
+        wh = WAIT_STALE_HOURS.get(r["priority"])
+        return bool(wh) and (now - r["updated"] >= wh * 3600)
     if is_direct_owner(r):
         if r["status"] == "new":
             return now - r["updated"] >= OWNER_NEW_STALE_SEC
@@ -119,8 +123,12 @@ def stale(r, now=None):
     return now - r["updated"] >= hours * 3600
 
 
-def overdue(r, today=None):
-    return bool(r.get("due")) and is_open(r) and r["status"] != "done" and r["due"] < (today or date.today().isoformat())
+def overdue(r, today=None, now=None):
+    if not is_open(r) or r["status"] == "done":
+        return False
+    if r.get("due_at") and (now or time.time()) > float(r["due_at"]):
+        return True
+    return bool(r.get("due")) and r["due"] < (today or date.today().isoformat())
 
 
 def ordered(items):
@@ -268,7 +276,7 @@ def _coalesce_into(target, title, who, client=None, priority=None, due=None, lin
     return target
 
 
-def add_or_coalesce(title, who, client=None, priority=None, due=None, link=None, owner=None, epic=None, segment=None, coalesce=True):
+def add_or_coalesce(title, who, client=None, priority=None, due=None, link=None, owner=None, epic=None, segment=None, coalesce=True, timebox=None):
     """Programmatic entry point: creates or coalesces a request, returning (req, action, reason, epic_matches)."""
     epic_matches = [] if (epic and segment) else find_epic_matches(title)
     with locked() as d:
@@ -286,6 +294,8 @@ def add_or_coalesce(title, who, client=None, priority=None, due=None, link=None,
             "client": client,
             "priority": priority or ("P1" if (who or "").strip().lower() in OWNER_NAMES else "P2"),
             "due": due or None,
+            "timebox_min": int(timebox) if timebox and int(timebox) > 0 else None,
+            "due_at": (now + int(timebox) * 60) if timebox and int(timebox) > 0 else None,
             "status": "new",
             "owner": owner,
             "epic": epic or None,
@@ -443,6 +453,7 @@ def main(argv=None):
     fields.add_argument("--client")
     fields.add_argument("-p", "--priority", type=str.upper, choices=PRIORITIES)
     fields.add_argument("--due", type=due_arg)
+    fields.add_argument("--timebox", type=int)
     fields.add_argument("--link", type=link_arg)
     fields.add_argument("--owner")
     fields.add_argument("--epic")
@@ -490,7 +501,7 @@ def main(argv=None):
             return 2
         r, action, reason, epic_matches = add_or_coalesce(
             a.title, a.who, client=a.client, priority=a.priority, due=a.due, link=a.link,
-            owner=a.owner, epic=a.epic, segment=a.segment, coalesce=a.coalesce,
+            owner=a.owner, epic=a.epic, segment=a.segment, coalesce=a.coalesce, timebox=a.timebox,
         )
         if a.json:
             print(json.dumps({"action": action, "reason": reason, "request": r, "epic_matches": epic_matches}))
@@ -551,9 +562,22 @@ def main(argv=None):
             changed = [k for k, v in given.items() if v != r.get(k)]
             for k in changed:
                 r[k] = given[k]
-            touch(r, "set " + ", ".join(f"{k}={r[k]}" for k in changed) if changed else None)
+            if a.timebox is not None:
+                if a.timebox <= 0:
+                    r["timebox_min"] = None
+                    r["due_at"] = None
+                    changed.append("timebox_min")
+                else:
+                    r["timebox_min"] = int(a.timebox)
+                    r["due_at"] = time.time() + int(a.timebox) * 60
+                    changed.append("timebox_min")
+            if r.get("status") in ("done", "told") and not r.get("completed_at"):
+                r["completed_at"] = time.time()
+            touch(r, "set " + ", ".join(f"{k}={r.get(k)}" for k in changed) if changed else None)
         else:
             r["status"] = {"wait": "waiting", "drop": "dropped"}.get(a.cmd, a.cmd)
+            if r["status"] in ("done", "told") and not r.get("completed_at"):
+                r["completed_at"] = time.time()
             touch(r, a.text or a.cmd)
     print(line(r))
     return 0

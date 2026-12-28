@@ -24,6 +24,10 @@ Tests run one actor on a quiet database; production runs retries, parallel worke
    and trusted later, after the user, role, or ownership changed; cache keys missing the tenant.
 7. **Status transitions** - `update(status: x)` that does not condition on the current status, so a late
    worker overwrites a newer terminal state.
+8. **Pre-lock decisions not re-derived after locking** - any decision, clamp, balance, or branch chosen
+   from a read BEFORE acquiring the row/advisory lock must be re-derived from the locked row (never
+   trusted across the lock boundary). Require a test that exercises two concurrent writers or proves
+   re-derivation after lock.
 
 ## Output
 

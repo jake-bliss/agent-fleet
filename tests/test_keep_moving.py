@@ -76,6 +76,25 @@ class MarkEnded(unittest.TestCase):
         self.assertEqual(board.mark_ended({"agents": []}, t, self.dir), 1)
         self.assertIsNone(board.watch_state("idle", None, status.last_event("dead", self.dir)))
 
+    def test_ended_and_non_iso_until_never_crash_last_event(self):
+        self.log("e1", "2026-12-07T08:05:06Z ended: tab gone; last said waiting: no PRs until answered")
+        ev = status.last_event("e1", self.dir)
+        self.assertEqual(ev["kind"], "ended")
+        self.assertIsNone(ev["until"])
+        self.assertTrue(ev["text"].endswith("no PRs until answered"))
+
+        self.log("w_bad", "2026-12-07T01:07:01Z waiting: held, no PRs until answered")
+        ev2 = status.last_event("w_bad", self.dir)
+        self.assertEqual(ev2["kind"], "waiting")
+        self.assertIsNone(ev2["until"])
+        self.assertEqual(ev2["text"], "held, no PRs until answered")
+
+        self.log("w_ok", "2026-12-07T01:07:01Z waiting: held, no PRs until answered until 2026-12-08T01:07:01Z")
+        ev3 = status.last_event("w_ok", self.dir)
+        self.assertEqual(ev3["kind"], "waiting")
+        self.assertEqual(ev3["text"], "held, no PRs until answered")
+        self.assertEqual(ev3["until"], status.parse_iso("2026-12-08T01:07:01Z"))
+
 
 class WatchdogMarksEndedOnFullBoard(unittest.TestCase):
     def test_sessions_hidden_from_the_mate_still_count_as_live(self):

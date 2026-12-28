@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "repo_path": "/path/to/your/repo",
+  "description": "Example incident-to-eval corpus: pin real reverted/incident PRs alongside size-matched clean PRs to score reviewer recall and clean-PR false-positive rate.",
+  "cases": [
+    {
+      "id": "INC-01",
+      "kind": "incident",
+      "repo": "app",
+      "pr_number": 1001,
+      "base_sha": "0000000000000000000000000000000000000001",
+      "head_sha": "0000000000000000000000000000000000000002",
+      "subject": "fix(auth): example reverted change",
+      "bug_class": "auth-return-to-drop",
+      "expected_severity": "important",
+      "expected_checklist_id": "REL-02",
+      "bug_files": ["app/controllers/sessions_controller.rb"],
+      "note": "Reverted after login return_to redirect dropped on SSO callback"
+    },
+    {
+      "id": "CLN-01",
+      "kind": "clean",
+      "repo": "app",
+      "pr_number": 1002,
+      "base_sha": "0000000000000000000000000000000000000003",
+      "head_sha": "0000000000000000000000000000000000000004",
+      "subject": "refactor: delete unused helper",
+      "bug_class": "clean-refactor",
+      "expected_severity": "none",
+      "expected_checklist_id": "",
+      "bug_files": ["lib/old_helper.rb"],
+      "note": "Control case: should trigger zero blocking findings"
+    }
+  ]
+}

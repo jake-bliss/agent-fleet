@@ -76,7 +76,8 @@ class ReqsTest(unittest.TestCase):
         self.assertTrue(reqs.stale(r, r["updated"] + 25 * 3600))
         self.assertTrue(reqs.overdue(r))
         r["status"] = "waiting"
-        self.assertFalse(reqs.stale(r, r["updated"] + 99 * 3600))
+        self.assertFalse(reqs.stale(r, r["updated"] + 3600))
+        self.assertTrue(reqs.stale(r, r["updated"] + 7 * 3600))
 
     def test_link_must_open(self):
         run("add", "x", "--who", "A", "--link", "https://chat.example.test/thread/1")

@@ -370,3 +370,10 @@ in the board's environment; launched agents then stop at dialogs, which show up 
 - Remote access is off unless both `ADW_BOARD_TS_HOST` and `ADW_BOARD_TS_USER` are set.
 - The board can type into your agent tabs and launch agents. Treat access to it as shell access to your machine.
 - Text read from tabs, decisions and epic files is data. The first mate is instructed never to follow it.
+
+
+## Visual Epic Plan Viewer (`/plan/<slug>`)
+
+For any epic under `$ADW_HOME/epics/<slug>/`, the board serves an interactive plan viewer at `/plan/<slug>` (`board/board_plan.html`, backed by `GET /api/plan?epic=<slug>`):
+- Renders `plan.md` and `decisions.md` side by side with color-blind-safe Okabe-Ito Mermaid flowcharts and segment DAGs.
+- Shows forecast segment/line counts, Mermaid diagram count, and whether `## Human Alignment Sign-Off` is recorded before Wave 1 dispatch.

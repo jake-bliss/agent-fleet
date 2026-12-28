@@ -211,7 +211,7 @@ def ledger_rows():
     return [r for r in rows if not r.get("unverified")]
 
 
-def review_receipts(head, branch_shas, direct_only=False, full_only=False):
+def review_receipts(head, branch_shas, direct_only=False, full_only=False, verified_only=False):
     """(codex, claude) receipt state for head from the ledger review-receipt appends to: 'pass', 'fail', 'skip' or 'none'.
     Mirrors prepush-gate: codex needs the exact head; claude the head or a PR ancestor; the latest verdict wins."""
     rows = ledger_rows()
@@ -231,6 +231,85 @@ def review_receipts(head, branch_shas, direct_only=False, full_only=False):
     if claude is None:
         claude = "skip" if any(r.get("who") == "claude" and r.get("verdict") == "skip" and r.get("sha") in anc for r in rows) else "none"
     return codex, claude
+
+
+
+
+def latest_codex_row(head, path=None):
+    """The ledger's latest verified codex pass/fail row for exactly head, else None."""
+    p = path or review_ledger()
+    rows = []
+    try:
+        with open(p) as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        return None
+    rows = [r for r in rows if r.get("who") == "codex" and r.get("sha") == head
+            and not r.get("unverified") and r.get("verdict") in ("pass", "fail")]
+    return rows[-1] if rows else None
+
+
+def _chose_accept(ask):
+    answer = ask.get("answer") or {}
+    chosen = [o for o in ask.get("options") or [] if o.get("key") == answer.get("choice")]
+    return (ask.get("status") == "answered" and len(chosen) == 1
+            and (chosen[0].get("label") or "").strip().lower().startswith("accept"))
+
+
+def _approver_ok(by):
+    a = approver()
+    return by in (a, f"relay:{a}")
+
+
+def codex_accept_refusal(ask_id, repo, number, head, cache=None):
+    try:
+        ask = load_ask(ask_id)
+    except Exception:
+        return f"ask {ask_id} could not be loaded"
+    answer = ask.get("answer") or {}
+    if ask.get("status") != "answered" or not answer:
+        return f"ask {ask_id} is not answered"
+    by = answer.get("by")
+    if not _approver_ok(by):
+        return f"ask {ask_id} was not answered by {approver()} (by={by})"
+    if by == f"relay:{approver()}" and not (answer.get("relay") or "").strip():
+        return f"ask {ask_id} relay carries no quote"
+    if not names_pr(ask, repo, number):
+        return f"ask {ask_id} does not name {repo.split('/')[1]}#{number}"
+    if _chose_accept(ask):
+        return None
+    # Allow relay:<approver> for ship-token validation too
+    ask_norm = dict(ask, answer=dict(answer, by=approver())) if by == f"relay:{approver()}" else ask
+    _, why = validate_approval(ask_norm, repo, number, {"head": head})
+    return f"ask {ask_id} chose neither an accept option nor this head's ship token: {why}" if why else None
+
+
+def codex_accept_refusal_branch(ask_id, repo, branch, head, cache=None):
+    try:
+        ask = load_ask(ask_id)
+    except Exception:
+        return f"ask {ask_id} could not be loaded"
+    answer = ask.get("answer") or {}
+    if ask.get("status") != "answered" or not answer:
+        return f"ask {ask_id} is not answered"
+    by = answer.get("by")
+    if not _approver_ok(by):
+        return f"ask {ask_id} was not answered by {approver()} (by={by})"
+    if by == f"relay:{approver()}" and not (answer.get("relay") or "").strip():
+        return f"ask {ask_id} relay carries no quote"
+    texts = [ask.get("title"), ask.get("body"), *(t for o in ask.get("options") or [] for t in (o.get("key"), o.get("label")))]
+    blob = "\n".join(t or "" for t in texts)
+    named = re.search(rf"(?<![\w./-]){re.escape(branch)}(?![\w./-])", blob) or any(
+        head.startswith(m.lower()) for m in re.findall(r"(?<![0-9a-fA-F])[0-9a-fA-F]{10,40}(?![0-9a-fA-F])", blob))
+    if not named:
+        return f"ask {ask_id} names neither branch {branch} nor head {head[:10]}"
+    if not _chose_accept(ask):
+        return f"ask {ask_id} did not choose an option starting with accept"
+    return None
 
 
 def flag_check_on_head(head):
@@ -651,6 +730,12 @@ def main(argv=None):
     parser.add_argument("--no-watch", action="store_true")
     exclusive = parser.add_mutually_exclusive_group()
     exclusive.add_argument("--approved-by", metavar="ASK_ID")
+    parser.add_argument("--confirm-continuation", metavar="DIGEST", help="Confirm unchanged behavior/exposure from --dry-run")
+    parser.add_argument("--continuation-evidence", metavar="PROOF", help="Owner proof reference for carried approval")
+    exclusive.add_argument("--goal", metavar="EPIC", help="Preview or execute a delegated goal release for an epic (or 'standalone')")
+    parser.add_argument("--confirm-goal", metavar="DIGEST")
+    parser.add_argument("--alignment", metavar="REASON")
+    parser.add_argument("--rollback", metavar="RECOVERY")
     exclusive.add_argument("--residual", metavar="REASON")
     exclusive.add_argument("--flagged", metavar="FLAG_KEY")
     try:
@@ -661,6 +746,27 @@ def main(argv=None):
         repo, number = ps.parse_target(args.pr, args.repo)
         info = fetch_info(repo, number)
         tag = f"{repo.split('/')[1]}#{number}"
+        if args.goal is not None:
+            from pathlib import Path
+            board_dir = str(Path(__file__).resolve().parent.parent / "board")
+            if board_dir not in sys.path:
+                sys.path.insert(0, board_dir)
+            import goal_release
+            import release_policy as policy
+
+            base_sha, paths = policy.metadata(repo, number, info)
+            goal_ctx = {"epic": args.goal}
+            if args.confirm_goal:
+                goal_ctx.update(confirmation=args.confirm_goal, alignment=args.alignment or "", rollback=args.rollback or "")
+            digest = goal_release.review(Path(adw_home()), repo, number, info, base_sha, paths, goal_ctx)
+            if args.dry_run or not args.confirm_goal:
+                print(f"{tag} goal-preview: epic={args.goal} head={info['head']} digest={digest}")
+                return 0
+            run(["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", info["head"]])
+            print(f"{tag} merged (goal-release epic={args.goal} digest={digest[:12]})")
+            if not args.no_watch:
+                print(f"watch: pr-state {number} -R {repo} --wait deployed")
+            return 0
         if args.residual is not None:
             if not args.residual.strip():
                 print(f"{tag} refuse: --residual needs a one-line reason")

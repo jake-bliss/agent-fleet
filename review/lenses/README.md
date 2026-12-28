@@ -16,6 +16,7 @@ What ships here:
 | `flag-coverage.md` | a PR that ships new behaviour behind a feature flag: every path stays off while the flag is off |
 | `house-style.md` | every diff: location, naming, result types, tests and the comments rule, graded against the repo's own guide |
 | `migration-lock-safety.md` | schema migrations — a Rails/Postgres example to adapt |
+| `test-revert-check.md` | every diff adding or editing tests: verifies each new guard/branch has a test that fails when reverted |
 
 ## Writing your own
 

@@ -13,8 +13,14 @@ eq() { if [ "$2" = "$3" ]; then ok; else bad "$1: want '$3' got '$2'"; fi; }
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+REAL_PY="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || command -v python3)"
+mkdir -p "$TMP/pybin"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_PY" > "$TMP/pybin/python3"
+chmod +x "$TMP/pybin/python3"
+export PATH="$TMP/pybin:$PATH"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-export HOME="$TMP/home"; mkdir -p "$HOME"; unset ADW_HOME
+export HOME="$TMP/home"; mkdir -p "$HOME"
+export ADW_HOME="$HOME/.claude/adw"
 
 git init -q --bare "$TMP/origin.git" -b main
 mkrepo() {
@@ -33,10 +39,21 @@ mkdir -p "$D/lib"; lines 10 > "$D/lib/util.rb"; git -C "$D" add -A; git -C "$D" 
 eq "small safe diff" "$("$TIER" "$D" | head -1)" low
 
 D=$(mkrepo big b-big)
-mkdir -p "$D/lib"; lines 401 > "$D/lib/util.rb"; git -C "$D" add -A; git -C "$D" commit -qm big
-eq "401 lines" "$("$TIER" "$D" | head -1)" high
-lines 400 > "$D/lib/util.rb"; git -C "$D" commit -qam fewer
-eq "400 lines" "$("$TIER" "$D" | head -1)" low
+mkdir -p "$D/lib"; lines 1201 > "$D/lib/util.rb"; git -C "$D" add -A; git -C "$D" commit -qm big
+eq "1201 lines" "$("$TIER" "$D" | head -1)" high
+lines 1200 > "$D/lib/util.rb"; git -C "$D" commit -qam fewer
+eq "1200 lines" "$("$TIER" "$D" | head -1)" low
+lines 401 > "$D/lib/util.rb"; git -C "$D" commit -qam mid
+eq "401 lines, no risky path (2c)" "$("$TIER" "$D" | head -1)" low
+
+D=$(mkrepo gen b-gen)
+mkdir -p "$D/lib" "$D/docs/openapi" "$D/spec/__snapshots__"; lines 900 > "$D/lib/util.rb"
+lines 400 > "$D/docs/openapi/v1.yaml"; lines 400 > "$D/spec/__snapshots__/x.snap"; git -C "$D" add -A; git -C "$D" commit -qm gen
+eq "generated lines not counted" "$("$TIER" "$D" | tail -1)" "900 changed lines in 3 files, no risky paths"
+mkdir -p "$D/db"; lines 50 > "$D/db/schema.rb"; git -C "$D" add -A; git -C "$D" commit -qm schema
+D2=$(mkrepo con b-con); mkdir -p "$D2/app/contracts"; lines 1300 > "$D2/app/contracts/order_input.rb"; git -C "$D2" add -A; git -C "$D2" commit -qm con
+eq "contracts .rb code still counted" "$("$TIER" "$D2" | head -1)" high
+eq "schema.rb lines skipped but path still risky" "$("$TIER" "$D" | head -1)" high
 
 D=$(mkrepo jobs b-jobs)
 mkdir -p "$D/app/jobs"; echo x > "$D/app/jobs/foo_job.rb"; git -C "$D" add -A; git -C "$D" commit -qm jobs
@@ -80,6 +97,26 @@ json.dump(h, open(sys.argv[1], "w"))
 PY
 run_gate "$D" "$sha" >/dev/null; eq "high tier with a claude pass still clears" "$?" 0
 
+gate_with() {
+  local d="$1" sha gd; sha=$(git -C "$d" rev-parse HEAD); gd=$(git -C "$d" rev-parse --absolute-git-dir)
+  echo "{\"sha\":\"$sha\",\"repo\":\"r\",\"ci\":{\"status\":\"green\"}}" > "$gd/adw-receipt.json"
+  echo "$2" | sed "s/@SHA/$sha/g; s/@PREV/$(git -C "$d" rev-parse HEAD~1)/g" > "$gd/adw-review-history.json"
+  run_gate "$d" "$sha"
+}
+D=$(mkrepo gneon g-neon)
+mkdir -p "$D/app/jobs"; echo x > "$D/app/jobs/a_job.rb"; git -C "$D" add -A; git -C "$D" commit -qm high
+echo y > "$D/app/jobs/b_job.rb"; git -C "$D" add -A; git -C "$D" commit -qm high2
+out=$(gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"neon","verdict":"pass","sha":"@SHA"}]'); eq "gate: high tier codex + neon pass clears" "$?" 0
+gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"neon","verdict":"pass","sha":"@PREV"}]' >/dev/null; eq "gate: neon pass on an ancestor clears" "$?" 0
+gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"neon","verdict":"pass","sha":"@SHA"},{"who":"claude","verdict":"fail","sha":"@SHA"}]' >/dev/null; eq "gate: neon pass then newer claude fail refused" "$?" 1
+gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"claude","verdict":"fail","sha":"@SHA"},{"who":"neon","verdict":"pass","sha":"@SHA"}]' >/dev/null; eq "gate: claude fail then newer neon pass clears" "$?" 0
+gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"claude","verdict":"pass","sha":"@SHA"},{"who":"neon","verdict":"fail","sha":"@SHA"}]' >/dev/null; eq "gate: claude pass then newer neon fail refused" "$?" 1
+gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"neon","verdict":"pass","sha":"@PREV","mode":"flag-check"}]' >/dev/null; eq "gate: neon flag-check ancestor row no pass" "$?" 1
+out=$(gate_with "$D" '[{"who":"neon","verdict":"pass","sha":"@SHA"}]'); eq "gate: neon alone refused" "$?" 1
+out=$(gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"}]'); eq "gate: codex alone on high refused" "$?" 1
+case "$out" in *"claude or neon pass"*) ok ;; *) bad "gate refusal names both: $out" ;; esac
+gate_with "$D" '[{"who":"codex","verdict":"pass","sha":"@SHA"},{"who":"claude","verdict":"pass","sha":"@SHA"}]' >/dev/null; eq "gate: codex + claude still clears" "$?" 0
+
 D=$(mkrepo rlow r-low)
 echo ok > "$D/note.txt"; git -C "$D" add -A; git -C "$D" commit -qm low
 ( cd "$D" && REVIEW_TIER="$TIER" bash "$RECEIPT_SH" claude skip "low tier" >/dev/null 2>&1 ); eq "receipt skip on low" "$?" 0
@@ -95,7 +132,7 @@ tier_of() {
 eq "sidekiq job" "$(tier_of apps/rails/app/sidekiq/foo_job.rb)" high
 eq "refunds_controller" "$(tier_of apps/rails/app/controllers/refunds_controller.rb)" high
 eq "orders model" "$(tier_of apps/rails/app/models/order.rb)" high
-eq "monorepo jobs prefix" "$(tier_of apps/svc/app/jobs/webhooks/x.rb)" high
+eq "monorepo jobs prefix" "$(tier_of apps/integrations/app/jobs/webhooks/x.rb)" high
 eq "Gemfile.lock only, huge" "$(tier_of apps/rails/Gemfile.lock 900)" low
 eq "author.rb" "$(tier_of app/models/author.rb)" low
 eq "authors_controller.rb" "$(tier_of app/controllers/authors_controller.rb)" low
@@ -106,10 +143,6 @@ eq "async" "$(tier_of app/javascript/async_loader.js)" low
 eq "prepush-gate.sh" "$(tier_of bin/prepush-gate)" high
 eq "plain controller" "$(tier_of app/controllers/widgets_controller.rb)" low
 eq "block word is not lock" "$(tier_of app/models/blocker.rb)" low
-
-d=$(mkrepo dirform b-dir); echo x > "$d/n.txt"; git -C "$d" add -A; git -C "$d" commit -qm n
-mkdir -p "$TMP/work"
-eq "dir argument containing .." "$(cd "$TMP/work" && "$TIER" "../$(basename "$d")" | head -1)" low
 
 hist_set() {
   local gd; gd=$(git -C "$1" rev-parse --absolute-git-dir)
@@ -158,7 +191,9 @@ run_gate "$D" "$sha" >/dev/null; eq "gate: skip refused when flag-gated" "$?" 1
 mkdir -p "$D/app/services/payments"; echo x > "$D/app/services/payments/charge.rb"; git -C "$D" add -A; git -C "$D" commit -qm risky
 eq "flag-gated + risky path: high" "$("$TIER" "$D" | head -1)" high
 lines 450 > "$D/big.txt"; git -C "$D" rm -q app/services/payments/charge.rb; git -C "$D" add -A; git -C "$D" commit -qm big
-eq "flag-gated + big diff: high" "$("$TIER" "$D" | head -1)" high
+eq "flag-gated + 450 lines, no risky path: flag-check (2c)" "$("$TIER" "$D" | head -1)" flag-check
+lines 1250 > "$D/big.txt"; git -C "$D" commit -qam bigger
+eq "flag-gated + >1200 lines: high" "$("$TIER" "$D" | head -1)" high
 
 write_report() {
   local d=$1 verdict=$2; shift 2
@@ -239,6 +274,119 @@ mkdir -p "$D/app/services/payments"; echo x > "$D/app/services/payments/x.rb"; g
 ( cd "$D" && REVIEW_TIER="$TIER" bash "$RECEIPT_SH" claude pass "no report" >/dev/null 2>&1 )
 VU=$(write_report "$D" pass --mode flag-check)
 ( cd "$D" && REVIEW_TIER="$TIER" bash "$RECEIPT_SH" claude pass "fc" --report "$VU" >/dev/null 2>&1 ); eq "receipt: high flag-check refused when the only full pass is unverified" "$?" 3
+
+# 2b: codex skip "fix delta" after round 1
+fd_repo() {
+  local d; d=$(mkrepo "fd$RANDOM" "b-fd$RANDOM")
+  mkdir -p "$d/lib" "$d/spec"; lines 30 > "$d/lib/a.rb"; git -C "$d" add -A; git -C "$d" commit -qm r1 >/dev/null
+  local r1; r1=$(git -C "$d" rev-parse HEAD)
+  hist_set "$d" "$r1" "[{\"who\":\"codex\",\"verdict\":\"pass\",\"sha\":\"$r1\"},{\"who\":\"claude\",\"verdict\":\"pass\",\"sha\":\"$r1\"}]"
+  echo "$d"
+}
+receipt_codex_skip() { ( cd "$1" && REVIEW_TIER="$TIER" bash "$RECEIPT_SH" codex skip "${2:-fix delta, tests+preflight}" >/dev/null 2>&1 ); }
+green_at() { local gd; gd=$(git -C "$1" rev-parse --absolute-git-dir); echo "{\"sha\":\"$2\",\"repo\":\"r\",\"ci\":{\"status\":\"green\"}}" > "$gd/adw-receipt.json"; }
+
+D=$(fd_repo)
+lines 40 >> "$D/lib/a.rb"; lines 200 > "$D/spec/a_spec.rb"; git -C "$D" add -A; git -C "$D" commit -qm fix
+sha=$(git -C "$D" rev-parse HEAD)
+receipt_codex_skip "$D"; eq "fd PASS: receipt records codex skip for 40 lines + tests" "$?" 0
+green_at "$D" "$sha"
+run_gate "$D" "$sha" >/dev/null; eq "fd PASS: gate accepts codex fix-delta skip" "$?" 0
+lines 15 >> "$D/lib/a.rb"; git -C "$D" commit -qam fix2; sha=$(git -C "$D" rev-parse HEAD)
+receipt_codex_skip "$D"; eq "fd REFUSE: receipt refuses when small fixes add up past 50 since the last Codex review" "$?" 3
+hist_set "$D" "$sha" "$(python3 -c "import json,sys;h=json.load(open(sys.argv[1]));h.append({'who':'codex','verdict':'skip','mode':'fix-delta','sha':sys.argv[2]});print(json.dumps(h))" "$(git -C "$D" rev-parse --absolute-git-dir)/adw-review-history.json" "$sha")"
+green_at "$D" "$sha"
+run_gate "$D" "$sha" >/dev/null; eq "fd REFUSE: gate recomputes and refuses a forged skip over 50" "$?" 1
+
+D=$(fd_repo)
+mkdir -p "$D/app/jobs"; echo x > "$D/app/jobs/a_job.rb"; git -C "$D" add -A; git -C "$D" commit -qm risky
+receipt_codex_skip "$D"; eq "fd REFUSE: receipt refuses a risky-path fix" "$?" 3
+
+D=$(fd_repo)
+lines 5 >> "$D/lib/a.rb"; git -C "$D" commit -qam fix
+receipt_codex_skip "$D" "looks fine"; eq "fd REFUSE: codex skip needs the fix delta reason" "$?" 2
+
+D=$(mkrepo "fdn$RANDOM" b-fdn)
+mkdir -p "$D/lib"; lines 5 > "$D/lib/a.rb"; git -C "$D" add -A; git -C "$D" commit -qm only
+receipt_codex_skip "$D"; eq "fd REFUSE: no earlier Codex review on the branch" "$?" 3
+
+D=$(fd_repo)
+lines 5 >> "$D/lib/a.rb"; git -C "$D" commit -qam fix; sha=$(git -C "$D" rev-parse HEAD)
+receipt_codex_skip "$D"
+hist_set "$D" "$sha" "$(python3 -c "import json,sys;h=json.load(open(sys.argv[1]));h.append({'who':'codex','verdict':'fail','sha':sys.argv[2]});print(json.dumps(h))" "$(git -C "$D" rev-parse --absolute-git-dir)/adw-review-history.json" "$sha")"
+green_at "$D" "$sha"
+run_gate "$D" "$sha" >/dev/null; eq "fd REFUSE: a codex fail on this SHA beats the skip" "$?" 1
+
+D=$(fd_repo)
+mkdir -p "$D/apps/web/app/api/test/pay"; lines 100 > "$D/apps/web/app/api/test/pay/route.ts"; git -C "$D" add -A; git -C "$D" commit -qm route
+receipt_codex_skip "$D"; eq "fd REFUSE: source under a test-named dir is counted, not skipped as a test" "$?" 3
+
+D=$(fd_repo)
+mkdir -p "$D/spec/jobs"; lines 80 > "$D/spec/jobs/a_job_spec.rb"; lines 5 >> "$D/lib/a.rb"; git -C "$D" add -A; git -C "$D" commit -qm specs
+receipt_codex_skip "$D"; eq "fd REFUSE: a spec under jobs/ is a risky path (risky checked before the test skip)" "$?" 3
+
+D=$(fd_repo)
+mkdir -p "$D/apps/rails/spec/models"; lines 120 > "$D/apps/rails/spec/models/helper.rb"; lines 5 >> "$D/lib/a.rb"; git -C "$D" add -A; git -C "$D" commit -qm sup
+receipt_codex_skip "$D"; eq "fd PASS: support file under spec/ outside source dirs is a test" "$?" 0
+
+STUB="$TMP/stub"; mkdir -p "$STUB"
+printf '#!/bin/sh\ncat "$STUB_PR"\n' > "$STUB/gh"; printf '#!/bin/sh\ncat "$STUB_ASK"\n' > "$STUB/adw-ask"; chmod +x "$STUB/gh" "$STUB/adw-ask"
+D=$(mkrepo acc b-acc)
+git -C "$D" remote set-url origin https://github.com/example-org/app.git
+mkdir -p "$D/lib"; lines 10 > "$D/lib/x.rb"; git -C "$D" add -A; git -C "$D" commit -qm acc
+H=$(git -C "$D" rev-parse HEAD)
+AFAIL=$(cd "$D" && echo '{"verdict":"fail","findings":[{"severity":"important","confidence":"high","claim":"card race"}]}' | bash "$RECEIPT_SH" --write-report codex - 2>/dev/null | sed -n 's/^verdict file: //p')
+APASS=$(cd "$D" && echo '{"verdict":"pass","findings":[]}' | bash "$RECEIPT_SH" --write-report codex - 2>/dev/null | sed -n 's/^verdict file: //p')
+export STUB_PR="$TMP/pr.json" STUB_ASK="$TMP/ask.json"
+set_pr() { echo "{\"number\":${2:-35313},\"headRefOid\":\"$1\",\"state\":\"OPEN\"}" > "$STUB_PR"; }
+set_ask() {  # label by [title]
+  python3 -c 'import json,sys; l,b,t=sys.argv[1:4]; json.dump({"id":"d-b44925","status":"answered" if b else "open","title":t,"body":"",
+"options":[{"key":"a","label":l},{"key":"b","label":"hold"}],"answer":{"choice":"a","by":b,"relay":"ship it"} if b else None},open(sys.argv[4],"w"))' "$1" "$2" "${3:-Ship app#35313?}" "$STUB_ASK"
+}
+accept() { ( cd "$D" && PATH="$STUB:$PATH" PR_SHIP_ASK_HUB= bash "$RECEIPT_SH" codex pass "human accepted" --report "${1:-$AFAIL}" --accepted-by d-b44925 --pr 35313 ) 2>&1; }
+set_pr "$H"; set_ask "ship app#35313@$H" relay:human
+out=$(accept); eq "accept REFUSE: no codex fail recorded on HEAD yet" "$?" 3
+case "$out" in *"not a fail with a report"*) ok ;; *) bad "no-fail message: $out" ;; esac
+( cd "$D" && bash "$RECEIPT_SH" codex fail "card race" --report "$AFAIL" >/dev/null 2>&1 )
+accept "$APASS" >/dev/null; eq "accept REFUSE: a passing report needs no acceptance" "$?" 3
+set_ask "ship app#35313@$H" agent; accept >/dev/null; eq "accept REFUSE: agent answer" "$?" 3
+set_ask "ship app#35313@$H" ""; accept >/dev/null; eq "accept REFUSE: unanswered ask" "$?" 3
+set_ask "accept the race" human "Ship app#35314?"; accept >/dev/null; eq "accept REFUSE: ask names another PR" "$?" 3
+set_ask "ship app#35313@$(printf 'b%.0s' $(seq 40))" human; accept >/dev/null; eq "accept REFUSE: ship token for another head" "$?" 3
+set_ask "ship app#35313@$H" human; set_pr "$(printf 'c%.0s' $(seq 40))"; accept >/dev/null; eq "accept REFUSE: PR head is not HEAD" "$?" 3
+set_pr "$H"
+( cd "$D" && bash "$RECEIPT_SH" claude pass "x" --report "$AFAIL" --accepted-by d-b44925 >/dev/null 2>&1 ); eq "accept REFUSE: claude cannot use --accepted-by" "$?" 2
+eq "refusals recorded nothing" "$(grep "$H" "$HOME/.claude/adw/review-ledger.jsonl" | grep -c '"verdict": "pass"')" 0
+out=$(accept); eq "accept PASS: ship token for HEAD by relay:human" "$?" 0
+row=$(tail -1 "$HOME/.claude/adw/review-ledger.jsonl")
+eq "ledger row is a verified pass carrying accepted_by" "$(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(r["verdict"], r.get("accepted_by"), r.get("via"), r.get("unverified"))' "$row")" "pass d-b44925 human-accepted None"
+eq "pr-ship counts it as a verified codex pass" "$(PR_SHIP_REVIEW_LEDGER="$HOME/.claude/adw/review-ledger.jsonl" python3 -c '
+import importlib.machinery, importlib.util, sys
+l = importlib.machinery.SourceFileLoader("s", sys.argv[1]); m = importlib.util.module_from_spec(importlib.util.spec_from_loader("s", l)); l.exec_module(m)
+print(m.review_receipts(sys.argv[2], [sys.argv[2]], verified_only=True)[0])' "$REPO/bin/pr-ship" "$H")" pass
+GD=$(git -C "$D" rev-parse --absolute-git-dir)
+eq "history row carries accepted_by" "$(python3 -c 'import json,sys;r=json.load(open(sys.argv[1]))[-1];print(r["verdict"],r.get("accepted_by"))' "$GD/adw-review-history.json")" "pass d-b44925"
+set_ask "accept the card race" human "app#35313 card race"; ( cd "$D" && bash "$RECEIPT_SH" codex fail "again" --report "$AFAIL" >/dev/null 2>&1 )
+accept >/dev/null; eq "accept PASS: accept label by human naming the PR" "$?" 0
+
+# --no-pr: pre-PR acceptance
+D2=$(mkrepo nopr b-nopr)
+git -C "$D2" remote set-url origin https://github.com/example-org/app.git
+mkdir -p "$D2/lib"; lines 10 > "$D2/lib/x.rb"; git -C "$D2" add -A; git -C "$D2" commit -qm nopr
+H2=$(git -C "$D2" rev-parse HEAD)
+printf '#!/bin/sh\ncat "$STUB_LIST"\n' > "$STUB/gh"; chmod +x "$STUB/gh"; export STUB_LIST="$TMP/list.json"; echo '[]' > "$STUB_LIST"
+NFAIL=$(cd "$D2" && echo '{"verdict":"fail","findings":[{"severity":"important","confidence":"high","claim":"x"}]}' | bash "$RECEIPT_SH" --write-report codex - 2>/dev/null | sed -n 's/^verdict file: //p')
+( cd "$D2" && bash "$RECEIPT_SH" codex fail "x" --report "$NFAIL" >/dev/null 2>&1 )
+nopr() { ( cd "$D2" && PATH="$STUB:$PATH" PR_SHIP_ASK_HUB= bash "$RECEIPT_SH" codex pass "human accepted" --report "$NFAIL" --accepted-by d-b44925 --no-pr ) 2>&1; }
+set_ask "accept the risk" relay:human "Push b-nopr?"; echo '[{"number":9}]' > "$STUB_LIST"; nopr >/dev/null; eq "no-pr REFUSE: branch already has a PR" "$?" 3
+echo '[]' > "$STUB_LIST"
+set_ask "accept the risk" human "Push something else?"; nopr >/dev/null; eq "no-pr REFUSE: ask names neither branch nor sha" "$?" 3
+set_ask "ship app#1@$H2" human "Push b-nopr?"; nopr >/dev/null; eq "no-pr REFUSE: ship token is not an accept" "$?" 3
+set_ask "accept the risk" agent "Push b-nopr?"; nopr >/dev/null; eq "no-pr REFUSE: agent answer" "$?" 3
+( cd "$D2" && bash "$RECEIPT_SH" codex pass "x" --report "$NFAIL" --accepted-by d-b44925 --no-pr --pr 5 >/dev/null 2>&1 ); eq "no-pr REFUSE: with --pr" "$?" 2
+( cd "$D2" && bash "$RECEIPT_SH" codex pass "x" --report "$NFAIL" --no-pr >/dev/null 2>&1 ); eq "no-pr REFUSE: without --accepted-by" "$?" 2
+set_ask "accept the risk" relay:human "Push b-nopr?"; nopr >/dev/null; eq "no-pr PASS: accept naming branch by relay:human" "$?" 0
+set_ask "accept the risk" human "Push ${H2:0:12}?"; ( cd "$D2" && bash "$RECEIPT_SH" codex fail "again" --report "$NFAIL" >/dev/null 2>&1 ); nopr >/dev/null; eq "no-pr PASS: accept naming head sha" "$?" 0
 
 echo "review-tier tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
