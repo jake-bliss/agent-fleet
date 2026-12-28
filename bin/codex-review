@@ -115,7 +115,18 @@ if [ "$MODE" = diff ]; then
   fi
   DIFF_FILE="$OUT_DIR/.codex-review-diff-$REPO-$TS-$$.patch"
   RUBRIC_DIR="$OUT_DIR/.codex-review-rubric-$REPO-$TS-$$"
-  trap 'rm -rf "$WORK" "$DIFF_FILE" "$RUBRIC_DIR"' EXIT INT TERM
+  BUDGET_PY="$ADW_HOME/review_budget.py"
+  [ -f "$BUDGET_PY" ] || BUDGET_PY="$SELF_DIR/../board/review_budget.py"
+  ADMISSION=""
+  review_end() {
+    local rc=$?
+    if [ -n "${ADMISSION:-}" ] && [ -f "$BUDGET_PY" ]; then
+      python3 -I "$BUDGET_PY" finish "$ADMISSION" "$rc" "$STDERR_F" || echo "Review accounting incomplete. Check status." >&2
+    fi
+    rm -rf "$WORK" "$DIFF_FILE" "$RUBRIC_DIR"
+  }
+  trap review_end EXIT
+  trap 'exit 2' INT TERM
   HEAD_SHA="$(git -C "$ABS" rev-parse HEAD)"
   git -C "$ABS" --no-pager diff "$FROM..$HEAD_SHA" > "$DIFF_FILE"
   [ -s "$DIFF_FILE" ] || die "diff is empty: $FROM..HEAD"
@@ -125,8 +136,10 @@ if [ "$MODE" = diff ]; then
   [ -z "$BEFORE_STATUS" ] || echo "codex-review: warning: worktree has uncommitted changes; only $FROM..HEAD is reviewed" >&2
 
   add_lens adversarial-review; add_lens callsite-coverage; add_lens house-style
-  if grep -qE '^(db/(migrate/|structure\.sql|schema\.rb)|.*/db/migrate/)' <<<"$CHANGED"; then add_lens migration-lock-safety; fi
+  if grep -qE '(^|/)db/(migrate/|structure\.sql|schema\.rb)' <<<"$CHANGED"; then add_lens migration-lock-safety; fi
+  if grep -qE '(^|/)app/(jobs|services|sidekiq)/.*\.rb$|(lock|ledger|sync).*\.rb$' <<<"$CHANGED"; then add_lens concurrency-stale-state; fi
   if grep -qiE "$TENANT_PATTERN" <<<"$ADDED"; then add_lens cross-tenant-isolation; fi
+  if grep -qE '(^|/)(test|tests|spec|__tests__)/|\.(test|spec)\.[jt]sx?$|_(test|spec)\.(rb|go)$' <<<"$CHANGED"; then add_lens test-revert-check; fi
   for l in ${LENSES[@]+"${LENSES[@]}"}; do lens_file "$l" >/dev/null; add_lens "$l"; done
 
   mkdir -p "$RUBRIC_DIR"
@@ -212,6 +225,9 @@ if [ -z "$EFFORT" ] && [ "$MODE" = diff ]; then EFFORT=$([ -n "$SINCE" ] && echo
 [ -z "$EFFORT" ] || ARGS+=(-c "model_reasoning_effort=\"$EFFORT\"")
 ARGS+=(-)
 
+if [ "$MODE" = diff ] && [ "${ADW_REVIEW_BUDGET:-on}" != off ] && [ -f "$BUDGET_PY" ]; then
+  ADMISSION="$(python3 -I "$BUDGET_PY" start codex "$ABS" "$BASE_REF" "$HEAD_SHA" "$SINCE")" || exit 4
+fi
 START=$SECONDS
 RC=0
 "$TIMEOUT_BIN" "$TIMEOUT" codex "${ARGS[@]}" < "$PROMPT_FILE" > "$STDOUT_F" 2> "$STDERR_F" || RC=$?

@@ -65,23 +65,23 @@ or, for a single scoped change, `/adw <repo-key> <brief.md>`. Open http://127.0.
 | `skills/plan-epic/` | `/plan-epic`: plan an epic with you in one tab, then hand it to the first mate (`adw-lead-state init --planning`, `handoff`) |
 | `skills/retro/`, `skills/efficiency-review/`, `skills/herdr/` | session retrospective, weekly spend review, driving herdr |
 | `hubd/` | local SQLite WAL coordination, telemetry, skill observability, verification stamps, reliability checklist matcher, and read-only Phase 1 Kaizen digest (`docs/hubd.md`, `docs/verification-and-kaizen.md`) |
-| `mcp_bridge/` | OAuth 2.1 + PKCE Streamable HTTP MCP bridge for ChatGPT Voice across all Herdr machines and spaces (`docs/voice-mcp.md`) |
-| `board/` | the ADW Board (including `/plan/<slug>` Okabe-Ito Mermaid epic plan viewer via `board_plan.html`), `adw-ask`, `adw-status`, `adw-epic-report`, `reqs.py`, `mux.py`, `terminals.py` |
-| `bin/` | `cow-worktree`, `ci-preflight`, `ci-frontend-fast.mjs` (`oxfmt` + `oxlint` + `typecheck` + `jest`), `review-receipt`, `prepush-gate`, `adw-launch`, `adw-work-feeder`, `adw-papercut`, `adw-lead-state`, pruning |
+| `mcp_bridge/` | OAuth 2.1 + PKCE Streamable HTTP MCP bridge for ChatGPT Voice across all Herdr machines and spaces, including Executor draft `list_drafts` / `send_draft` / `delete_draft` tools (`docs/voice-mcp.md`) |
+| `board/` | the ADW Board (including `/plan/<slug>` Okabe-Ito Mermaid epic plan viewer via `board_plan.html`), `adw-ask` (`--class response`, `blocker`, `--urgent` pager hook), `owner.py` (outcome owners, `reconcile_merged`, `release_dead_pane`, `reopen_outcome`), `goal_release.py`, `approval_continuity.py`, `hosted_ci.py`, `release_policy.py`, `review_budget.py`, `discord_bot.py` (two-way Discord DM ask triage), `adw-status`, `adw-epic-report`, `reqs.py` (`--timebox` & wait-stale tracking), `mux.py`, `terminals.py` |
+| `bin/` | `cow-worktree`, `ci-preflight`, `ci-frontend-fast.mjs` (`oxfmt` + `oxlint` + `typecheck` + `jest`), `review-receipt`, `prepush-gate`, `adw-launch`, `adw-work-feeder`, `adw-papercut`, `adw-lead-state`, `adw-page` (urgent Discord DM pager), `fleet-rolling-metrics.py` (24h/7d KPIs, standalone stuck/waiting & aggression tiers), pruning |
 | `bin/req` | `req add\|ls\|show\|set\|doing\|wait\|done\|told`: the queue of ad-hoc asks, kept in `$ADW_HOME/state/requests.json`; shown on the board and the digest, stale ones wake the first mate |
 | `bin/adw-mux` | `adw-mux list\|get\|send\|read\|keys\|focus\|run` for herdr app terminals (ids `t7` or `<machine>/t7`; config `$ADW_HOME/mux.json` from `config/mux.example.json`) |
 | `bin/review-tier`, `mate-cost` | `review-tier` computes 3-tier verification gates (`--proof-only` Tier 0 `<=400` non-test lines + `.adw/evidence.md`, `--second-model` Tier 1/2, `--fix-delta` small fixes); `mate-cost` reports daily context and cost |
-| `bin/pr-state`, `pr-ship`, `pr-reply` | PR CI/review/merge state, rule-gated merge, review-thread replies; configured by `$ADW_HOME/pr-tools.json` |
-| `bin/neon-review`, `agy-opus-review`, `agy-claude-worker` | detached sandboxed Antigravity (`agy`) review with base-branch rubric pinning, diff-triggered checklist, `--prior-report` dedup, and per-pool quota floor |
+| `bin/pr-state`, `pr-ship`, `pr-reply` | PR CI/review/merge state, rule-gated merge (`--approved-by`, `--goal` delegated goal releases, `--residual`, `--flagged`), review-thread replies; configured by `$ADW_HOME/pr-tools.json` |
+| `bin/neon-review`, `agy-opus-review`, `agy-claude-worker` | detached sandboxed Antigravity (`agy`) review with base-branch rubric pinning, diff-triggered checklist, `test-revert-check` lens, review budget admission, `--prior-report` dedup, and per-pool quota floor |
 | `bin/quota-router`, `shadow-ab-label` | dynamic cross-provider quota-band advisor and strictly read-only shadow A/B event-labeling evaluator |
-| `bin/codex-review`, `claude-review`, `efficiency-report` | second-model review (with base-branch rubric pinning, diff-triggered checklist, and `--prior-report` bug-class convergence), headless Claude review, context-spend report |
+| `bin/codex-review`, `claude-review`, `efficiency-report` | second-model review (with base-branch rubric pinning, diff-triggered checklist, `test-revert-check` lens, review budget admission, and `--prior-report` bug-class convergence), headless Claude review, context-spend report |
 | `bin/adw-tick`, `adw-disk-check` | cheap lead wake check; host disk reading the board alerts on |
 | `bin/adw-respawn`, `dev-cleanup` | restart a terminal's claude session in place keeping its labels, cwd and session; prune merged worktrees across `ADW_CLEANUP_REPOS` |
 | `hooks/` | `tool-adoption`, `model-pin`, `cross-model-review`, `compact-resume`, `hc-session-state` Claude Code hooks, and herdr's state hook; see `docs/hooks.md` |
 | `tests/` | unit tests (`python3 -m unittest discover -s tests` and `tests/test_review_tier.sh`); every test isolates `ADW_HOME` and the `hc` binary |
 | `review/` | the shared review contract, lenses (`review/lenses/`), and hub-pinned diff-triggered `reliability-checklist.example.yml` |
 | `evals/` | incident-to-eval reviewer benchmark harness (`eval-review-incidents.py`) and `corpus.example.json` |
-| `templates/` | herdr pane templates including top-level proof-first `coder.md`, `lead.md`, `mate.md`, `second-mate.md`, `session.md` |
+| `templates/` | herdr pane templates including top-level proof-first `coder.md`, `lead.md`, `mate.md`, `second-mate.md`, `session.md`, and `first-mate-invariants.md` (<5s delegation, human voice, Decide Queue & one-way `--class response` rules) |
 | `config/` | example configs, copied into `$ADW_HOME` by the installer |
 | `launchd/` | the board's launchd template |
 | `agents/` | example subagents: `worker`, `validator`, `ui-qa`, `reviewer`, `codex`, `adw-conductor` |

@@ -608,6 +608,16 @@ def build(args):
                                and is_mate_session(a["session"])), None)}
     now = time.time()
     b["requests"] = [{**r, "stale": reqs.stale(r, now), "overdue": reqs.overdue(r)} for r in reqs.open_items()]
+    try:
+        owners_data = json.loads((EPICS.parent / "state/owners.json").read_text())
+        b["owners"] = {k: v for k, v in owners_data.items() if isinstance(v, dict)} if isinstance(owners_data, dict) else {}
+    except (OSError, ValueError):
+        b["owners"] = {}
+    for k, o in b["owners"].items():
+        if o.get("mode") == "owner" and o.get("stage") not in ("reported", "cancelled") and o.get("epic") and o.get("pane"):
+            for ep in epics:
+                if ep["epic"] == o["epic"]:
+                    ep["owner_pane"] = o["pane"]
     b["needs"] = needs_you(b)
     return b
 
@@ -620,7 +630,8 @@ def needs_you(b):
     out = []
     for d in b.get("decisions") or []:
         if d["status"] == "open" and not snoozed(b, "d:" + d["id"]):
-            out.append({"key": "d:" + d["id"], "kind": "decision", "id": d["id"], "title": d["title"], "age": d.get("created"),
+            k = "blocker" if d.get("class") == "blocker" else "response" if d.get("class") == "response" else "decision"
+            out.append({"key": "d:" + d["id"], "kind": k, "id": d["id"], "title": d["title"], "age": d.get("created"),
                         "epic": d.get("epic"), "source": "decision"})
     for i in b.get("interrupts") or []:
         if i["kind"] not in MATE_INTERRUPT_KINDS:
@@ -1233,6 +1244,10 @@ def digest(b):
         when = f" ({ago_s(n['age'])})" if n["age"] else ""
         if n["kind"] == "decision":
             needs.append(f"- decision `{n['id']}` [{n.get('epic') or '-'}] {n['title']}{when}")
+        elif n["kind"] == "blocker":
+            needs.append(f"- blocker `{n['id']}` [{n.get('epic') or '-'}] {n['title']}{when}")
+        elif n["kind"] == "response":
+            needs.append(f"- response `{n['id']}` [{n.get('epic') or '-'}] {n['title']}{when}")
         elif n["kind"] == "interrupt":
             needs.append(f"- interrupt `{n['id']}` [{n.get('epic') or '-'}] [{n['source']}] {untrusted(n['title'])}{when}")
         elif n["kind"] == "authorize":
@@ -1597,6 +1612,15 @@ def watchdog_locked(args):
     if not args.dry_run:
         asks.apply_defaults()
         asks.retry_deliveries()
+        try:
+            _rm_ts = EPICS.parent / "state/reconcile-merged.ts"
+            if not _rm_ts.exists() or time.time() - _rm_ts.stat().st_mtime >= 900:
+                import owner as _owner_mod
+                _owner_mod.reconcile_merged(EPICS.parent)
+                _rm_ts.parent.mkdir(parents=True, exist_ok=True)
+                _rm_ts.write_text(str(int(time.time())))
+        except Exception:
+            pass
     full = build(args)
     if full.get("agents") is None:
         print("watchdog: no terminal backend available; skipping this run", file=sys.stderr)

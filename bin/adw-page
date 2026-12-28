@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Urgent-only Discord DM pager for the operator (REST API only; never opens a gateway)."""
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+ADW_HOME = os.environ.get("ADW_HOME") or os.path.expanduser("~/.claude/adw")
+TOKEN_FILE = os.environ.get("ADW_DISCORD_TOKEN_FILE") or os.path.expanduser("~/.config/adw-secrets/discord-bot.token")
+STATE_DIR = os.path.join(ADW_HOME, "state")
+ASKS_DIR = os.path.join(ADW_HOME, "asks")
+DM_CACHE = os.path.join(STATE_DIR, "discord-dm-channel.json")
+DEDUPE_FILE = os.path.join(STATE_DIR, "discord-pages.json")
+OPERATOR_USER_ID = os.environ.get("ADW_DISCORD_USER_ID", "")
+API_BASE = "https://discord.com/api/v10"
+
+SECRET_PATTERNS = [
+    re.compile(r"https://discord\.com/api/webhooks/\d+/[^\s]+"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b"),
+]
+
+
+def sanitize(text: str, limit: int = 1600) -> str:
+    s = (text or "").strip()
+    for pat in SECRET_PATTERNS:
+        s = pat.sub("[REDACTED]", s)
+    return s[:limit]
+
+
+def load_token() -> str:
+    if not os.path.exists(TOKEN_FILE):
+        raise RuntimeError("Discord bot token file missing")
+    tok = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+    if not tok:
+        raise RuntimeError("Discord bot token file is empty")
+    return tok
+
+
+def api_post(path: str, payload: dict, token: str) -> dict:
+    req = urllib.request.Request(
+        f"{API_BASE}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bot {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "DiscordBot (https://example.com/agent-fleet, 1.0)",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Discord HTTP {e.code}") from None
+
+
+def get_dm_channel(token: str) -> str:
+    if not OPERATOR_USER_ID:
+        raise RuntimeError("ADW_DISCORD_USER_ID is not configured")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if os.path.exists(DM_CACHE):
+        try:
+            data = json.load(open(DM_CACHE, "r", encoding="utf-8"))
+            if data.get("user_id") == OPERATOR_USER_ID and data.get("channel_id"):
+                return str(data["channel_id"])
+        except Exception:
+            pass
+    resp = api_post("/users/@me/channels", {"recipient_id": OPERATOR_USER_ID}, token)
+    cid = str(resp["id"])
+    with open(DM_CACHE, "w", encoding="utf-8") as f:
+        json.dump({"user_id": OPERATOR_USER_ID, "channel_id": cid}, f)
+    return cid
+
+
+def check_dedupe(key: str, cooldown_sec: int, force: bool) -> bool:
+    if force or not key:
+        return True
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    data = {}
+    if os.path.exists(DEDUPE_FILE):
+        try:
+            data = json.load(open(DEDUPE_FILE, "r", encoding="utf-8"))
+        except Exception:
+            data = {}
+    last = data.get(key, 0)
+    return (now - last) >= cooldown_sec
+
+
+def record_dedupe(key: str) -> None:
+    if not key:
+        return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    data = {}
+    if os.path.exists(DEDUPE_FILE):
+        try:
+            data = json.load(open(DEDUPE_FILE, "r", encoding="utf-8"))
+        except Exception:
+            data = {}
+    cutoff = now - 14 * 86400
+    data = {k: v for k, v in data.items() if isinstance(v, (int, float)) and v >= cutoff}
+    data[key] = now
+    tmp = DEDUPE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, DEDUPE_FILE)
+
+
+def ask_components(aid: str):
+    p = os.path.join(ASKS_DIR, f"{aid}.json")
+    if not os.path.exists(p):
+        return None
+    try:
+        d = json.load(open(p, "r", encoding="utf-8"))
+    except Exception:
+        return None
+    opts = d.get("options") or []
+    rec = d.get("recommend")
+    btns = []
+    for o in opts[:4]:
+        k = str(o["key"])
+        lbl = f"{k}: {o.get('label', '')}"
+        if len(lbl) > 75:
+            lbl = lbl[:72] + "..."
+        btns.append({
+            "type": 2,
+            "style": 1 if (rec and k == rec) else 2,
+            "label": lbl,
+            "custom_id": f"ask:{aid}:{k}",
+        })
+    if d.get("body"):
+        btns.append({"type": 2, "style": 2, "label": "Details", "custom_id": f"ask_detail:{aid}"})
+    return [{"type": 1, "components": btns}] if btns else None
+
+
+def build_digest() -> str | None:
+    if not os.path.isdir(ASKS_DIR):
+        return None
+    asks = []
+    for fn in os.listdir(ASKS_DIR):
+        if not (fn.startswith("d-") and fn.endswith(".json")):
+            continue
+        try:
+            d = json.load(open(os.path.join(ASKS_DIR, fn), "r", encoding="utf-8"))
+        except Exception:
+            continue
+        if d.get("status") == "open":
+            asks.append(d)
+    if not asks:
+        return None
+    asks.sort(key=lambda d: (0 if d.get("urgent") else 1, -(d.get("created") or 0)))
+    lines = [f"**[DIGEST] {len(asks)} open blocking ask(s) waiting for review**"]
+    for d in asks[:12]:
+        tag = "[URGENT] " if d.get("urgent") else ""
+        opts = "/".join(str(o["key"]) for o in (d.get("options") or [])[:4])
+        lines.append(f"• {tag}`{d['id']}` ({opts or 'manual'}): {sanitize(d.get('title', ''), 100)}")
+    if len(asks) > 12:
+        lines.append(f"…and {len(asks) - 12} more.")
+    lines.append("Reply `queue` for one-tap buttons, `d-xxxxxx <choice> [note]` to answer directly, or open the board.")
+    return "\n".join(lines)[:1900]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Send an urgent Discord DM page to the operator")
+    ap.add_argument("--test", action="store_true", help="Send a test DM right now")
+    ap.add_argument("--digest", action="store_true", help="Send quiet batched summary of open blocking asks (silent if 0 open)")
+    ap.add_argument("--key", default="", help="Dedupe key (e.g. ask:d-123456)")
+    ap.add_argument("--severity", choices=["urgent", "critical", "info"], default="urgent")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--body", default="")
+    ap.add_argument("--ask", default="", help="Optional ask ID to highlight")
+    ap.add_argument("--cooldown", type=int, default=21600, help="Dedupe cooldown seconds (default 6h)")
+    ap.add_argument("--force", action="store_true", help="Bypass dedupe cooldown")
+    args = ap.parse_args()
+
+    if args.digest:
+        content = build_digest()
+        if not content:
+            print("skipped (0 open asks)")
+            return 0
+        token = load_token()
+        cid = get_dm_channel(token)
+        resp = api_post(f"/channels/{cid}/messages", {"content": content}, token)
+        print(f"sent digest dm_id={resp.get('id')}")
+        return 0
+
+    if args.test:
+        title = "ADW Fleet Urgent Pager — Test Ping"
+        body = "If you see this in Discord DMs, urgent paging from hub-host is live. Routine items stay quiet; only urgent items, prod regressions, or hub stalls will ping here."
+        key = ""
+        sev = "info"
+        force = True
+    else:
+        if not args.title and not args.body:
+            print("error: --title or --body required", file=sys.stderr)
+            return 2
+        title = args.title or "Urgent Fleet Item"
+        body = args.body
+        key = args.key
+        sev = args.severity
+        force = args.force
+
+    if not check_dedupe(key, args.cooldown, force):
+        print(f"skipped (dedupe active for {key})")
+        return 0
+
+    tag = {"critical": "[CRITICAL]", "urgent": "[URGENT]", "info": "[TEST]"}[sev]
+    parts = [f"**{tag} {sanitize(title, 200)}**"]
+    if body:
+        parts.append(sanitize(body, 1400))
+    if args.ask:
+        parts.append(f"Ask: `{sanitize(args.ask, 40)}` — open the Decide Queue to respond.")
+    elif not args.test:
+        parts.append("Open the board to check.")
+    content = "\n".join(parts)[:1900]
+
+    token = load_token()
+    cid = get_dm_channel(token)
+    payload = {"content": content}
+    if args.ask:
+        comps = ask_components(args.ask)
+        if comps:
+            payload["components"] = comps
+    resp = api_post(f"/channels/{cid}/messages", payload, token)
+    if key:
+        record_dedupe(key)
+    print(f"sent dm_id={resp.get('id')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

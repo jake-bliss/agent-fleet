@@ -86,3 +86,18 @@ passes even with the preload deliberately removed — the render lazily loaded a
 **Every query-count assertion must run against a COLD association state**, before anything else in
 the test touches that object. Mutation-check every such assertion by deleting the preload it guards —
 if the test still passes, the assertion is decorative.
+
+## Parallel entry points must carry the same auth, active, and sanitize filters
+
+When a diff adds or modifies an alternate entry point (`without_*`, `*_rowless`, precomputed aliases,
+alternate readers/writers/resenders, or parallel routes), enumerate EVERY sibling entry point for the
+same domain object and compare their guards side by side. Missing tenant scoping, dropped active/locked
+status filters, omitted ownership checks, or unsanitized output fields (e.g., exposing email through
+a display name field) on a parallel path is an **Important** (or **Critical** if cross-tenant/PII) finding.
+
+## Every new guard needs a test that fails without it
+
+Each new conditional, guard clause, early return, rescue, or error handler branch in the diff needs a
+named test that fails when that line is deleted. A test that injects the decision (a stubbed lambda or
+mocked policy) does not count for the real decision. Name the test per branch; a branch with none is
+an **Important** finding.

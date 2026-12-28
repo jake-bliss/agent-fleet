@@ -58,8 +58,14 @@ kill_pane() {
 
 CLEANUP_DIRS=()
 DETACHED_WT=""; DETACHED_SRC=""
+ADMISSION=""
+BUDGET_PY="${ADW_HOME:-$HOME/.claude/adw}/review_budget.py"
+[ -f "$BUDGET_PY" ] || BUDGET_PY="$SCRIPTS_DIR/../board/review_budget.py"
 on_exit() {
   local rc=$?
+  if [ -n "$ADMISSION" ] && [ -f "$BUDGET_PY" ]; then
+    python3 -I "$BUDGET_PY" finish "$ADMISSION" "$rc" || echo "Review accounting incomplete. Check status." >&2
+  fi
   kill_pane
   if [ -n "$DETACHED_WT" ] && [ -n "$DETACHED_SRC" ]; then
     git -C "$DETACHED_SRC" worktree remove --force "$DETACHED_WT" >/dev/null 2>&1 || rm -rf "$DETACHED_WT"
@@ -531,10 +537,9 @@ BEFORE_STATUS="$(git -C "$REVIEW_DIR" status --porcelain=v1)"
 
 add_lens adversarial-review; add_lens callsite-coverage; add_lens house-style
 if grep -qE '(^|/)db/(migrate/|structure\.sql|schema\.rb)' <<<"$CHANGED"; then add_lens migration-lock-safety; fi
-if grep -qE '(^|/)(app/jobs/webhooks/|lib/webhook_handling_features/|app/services/sync_engine/(connections|exporters|extractors|importers|transformers)/)' <<<"$CHANGED"; then add_lens mlm-sync-correctness; fi
 if grep -qE '(^|/)app/(jobs|services|sidekiq)/.*\.rb$|(lock|ledger|sync).*\.rb$' <<<"$CHANGED"; then add_lens concurrency-stale-state; fi
-if grep -qE '\.rb$' <<<"$CHANGED" && grep -qE 'company_id|Company\.|Current\.company|tenant' <<<"$ADDED"; then add_lens cross-tenant-isolation; fi
-if { [[ "$ABS" == *droplet* ]] || grep -qiE 'droplet' <<<"$CHANGED"; } && grep -qE '\.(ts|tsx|js|jsx|mjs)$' <<<"$CHANGED"; then add_lens droplet-security; fi
+if grep -qE '\.rb$' <<<"$CHANGED" && grep -qiE "${NEON_REVIEW_TENANT_PATTERN:-tenant|company_id|account_id|org(anization)?_id|workspace_id}" <<<"$ADDED"; then add_lens cross-tenant-isolation; fi
+if grep -qE '(^|/)(test|tests|spec|__tests__)/|\.(test|spec)\.[jt]sx?$|_(test|spec)\.(rb|go)$' <<<"$CHANGED"; then add_lens test-revert-check; fi
 for l in ${LENSES[@]+"${LENSES[@]}"}; do add_lens "$l"; done
 for l in "${SELECTED[@]}"; do [ -f "$LENS_DIR/$l.md" ] || die "missing lens file: $LENS_DIR/$l.md"; done
 
@@ -602,6 +607,10 @@ EOT
 } > "$RUNDIR/prompt.md"
 
 build_settings "$REVIEW_DIR" "$RUNDIR/settings.json" "$SRC_ABS"
+if [ "${ADW_REVIEW_BUDGET:-on}" != off ] && [ -f "$BUDGET_PY" ]; then
+  review_model="${REVIEW_MODEL:-neon}"
+  ADMISSION="$(python3 -I "$BUDGET_PY" start "$review_model" "$SRC_ABS" "$BASE_REF" "$RUN_SHA" "$SINCE")" || exit 4
+fi
 
 PANE="nr-$(date +%m%d%H%M%S)-$$"
 INSTR="Read $RUNDIR/prompt.md completely and follow it exactly. It tells you to write your review as JSON to $RESULT."

@@ -730,6 +730,12 @@ def main(argv=None):
     parser.add_argument("--no-watch", action="store_true")
     exclusive = parser.add_mutually_exclusive_group()
     exclusive.add_argument("--approved-by", metavar="ASK_ID")
+    parser.add_argument("--confirm-continuation", metavar="DIGEST", help="Confirm unchanged behavior/exposure from --dry-run")
+    parser.add_argument("--continuation-evidence", metavar="PROOF", help="Owner proof reference for carried approval")
+    exclusive.add_argument("--goal", metavar="EPIC", help="Preview or execute a delegated goal release for an epic (or 'standalone')")
+    parser.add_argument("--confirm-goal", metavar="DIGEST")
+    parser.add_argument("--alignment", metavar="REASON")
+    parser.add_argument("--rollback", metavar="RECOVERY")
     exclusive.add_argument("--residual", metavar="REASON")
     exclusive.add_argument("--flagged", metavar="FLAG_KEY")
     try:
@@ -740,6 +746,27 @@ def main(argv=None):
         repo, number = ps.parse_target(args.pr, args.repo)
         info = fetch_info(repo, number)
         tag = f"{repo.split('/')[1]}#{number}"
+        if args.goal is not None:
+            from pathlib import Path
+            board_dir = str(Path(__file__).resolve().parent.parent / "board")
+            if board_dir not in sys.path:
+                sys.path.insert(0, board_dir)
+            import goal_release
+            import release_policy as policy
+
+            base_sha, paths = policy.metadata(repo, number, info)
+            goal_ctx = {"epic": args.goal}
+            if args.confirm_goal:
+                goal_ctx.update(confirmation=args.confirm_goal, alignment=args.alignment or "", rollback=args.rollback or "")
+            digest = goal_release.review(Path(adw_home()), repo, number, info, base_sha, paths, goal_ctx)
+            if args.dry_run or not args.confirm_goal:
+                print(f"{tag} goal-preview: epic={args.goal} head={info['head']} digest={digest}")
+                return 0
+            run(["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", info["head"]])
+            print(f"{tag} merged (goal-release epic={args.goal} digest={digest[:12]})")
+            if not args.no_watch:
+                print(f"watch: pr-state {number} -R {repo} --wait deployed")
+            return 0
         if args.residual is not None:
             if not args.residual.strip():
                 print(f"{tag} refuse: --residual needs a one-line reason")

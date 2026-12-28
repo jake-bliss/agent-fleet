@@ -186,8 +186,8 @@ def list_agents():
     return agents if ok else None
 
 
-GATED = ("merge", "prod-write", "money", "auth", "customer-data", "scope", "irreversible")
-NON_GATED = ("reversible", "design", "split", "redesign", "fix-streak", "size", "sequencing")
+GATED = ("merge", "prod-write", "money", "auth", "customer-data", "scope", "irreversible", "blocker", "response")
+NON_GATED = ("reversible", "design", "split", "redesign", "fix-streak", "size", "sequencing", "in-plan")
 PR_SHAPE_CLASSES = ("size", "split")
 _DANGER = (r"publish|release|\bdrop\b|prod|deploy|delete|drop |refund|price|pricing|charge|credential|secret|token|migrat|rollback"
            r"|payout|api[- ]?key|password|purge|wipe|truncat|tear[- ]?down|void(?:ing)? invoice|issu(?:e|ing) credit"
@@ -472,6 +472,8 @@ def cmd_new(a):
          "title": a.title, "epic": a.epic, "body": body, "options": options, "class": cls,
          "recommend": a.recommend, "pane": pane_ref(pane), "session": None,
          "cwd": os.getcwd(), "default_at": None}
+    if getattr(a, "urgent", False):
+        d["urgent"] = True
     why = gate_reason(d)
     if why:
         d["gated_reason"] = why
@@ -512,6 +514,17 @@ def cmd_new(a):
             print("already answered" if "is answered" in str(e) else str(e), file=sys.stderr)
             return
         print(f"auto-applied {a.recommend}", file=sys.stderr)
+    if getattr(a, "urgent", False) and load(d["id"]).get("status") == "open":
+        pager = shutil.which("adw-page")
+        if pager:
+            try:
+                subprocess.run(
+                    [pager, "--key", f"ask:{d['id']}", "--severity", "urgent",
+                     "--ask", d["id"], "--title", a.title, "--body", (body or "")[:800]],
+                    check=False, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 def cmd_list(a):
@@ -570,6 +583,7 @@ def main():
     n.add_argument("--recommend")
     n.add_argument("--default-after")
     n.add_argument("--class", dest="cls")
+    n.add_argument("--urgent", action="store_true", help="Page the operator via adw-page if this ask stays open")
     ls = sp.add_parser("list")
     ls.add_argument("--all", action="store_true")
     ls.add_argument("--json", action="store_true")
